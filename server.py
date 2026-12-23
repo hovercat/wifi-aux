@@ -7,6 +7,7 @@
 
 import argparse
 import asyncio
+import re
 import signal
 import socket
 import subprocess
@@ -65,6 +66,14 @@ def virtual_sink():
         if pactl("get-default-sink") == SINK and previous:
             subprocess.run(["pactl", "set-default-sink", previous])
         unload_sink()
+
+
+def reveal_host(sdp: str, ip: str) -> str:
+    """Put the phone's IP in place of the random .local name browsers hide it behind.
+
+    Resolving that name needs multicast, which often fails over WLAN.
+    """
+    return re.sub(r"\S+\.local(?= \d+ typ host)", ip, sdp)
 
 
 class PhoneTrack(MediaStreamTrack):
@@ -131,7 +140,8 @@ class Broadcaster:
     async def offer(self, request: web.Request) -> web.Response:
         try:
             body = await request.json()
-            offer = RTCSessionDescription(sdp=body["sdp"], type=body["type"])
+            sdp = reveal_host(body["sdp"], request.remote)
+            offer = RTCSessionDescription(sdp=sdp, type=body["type"])
         except (ValueError, KeyError, TypeError):
             raise web.HTTPBadRequest(text="expected JSON with sdp and type")
 
