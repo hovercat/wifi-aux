@@ -1,19 +1,23 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["aiohttp>=3.11", "aiortc>=1.18,<2", "av>=14", "segno>=1.6"]
+# dependencies = ["aiohttp>=3.11", "aiortc>=1.18,<2", "av>=14", "cryptography>=44", "segno>=1.6"]
 # ///
-"""Send PC sound to phones on the LAN over WebRTC."""
+"""Send PC sound to phones on the LAN over WebRTC, and their microphone back."""
 
 import argparse
 import asyncio
+import fcntl
+import ipaddress
 import math
 import re
 import signal
 import socket
+import ssl
 import subprocess
 from array import array
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
 
@@ -26,10 +30,18 @@ from aiortc import (
     RTCPeerConnection,
     RTCSessionDescription,
 )
+from aiortc.mediastreams import MediaStreamError
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 BUILD = Path(__file__).parent / "web" / "build"
+CERTS = Path(__file__).parent / ".cert"
 SINK = "wifi_aux"
 TAP = f"{SINK}_tap"  # swallows the sound that SINK passes on; recorded from here
+MIC = f"{SINK}_mic"
+MIC_TAP = f"{MIC}_tap"  # phones play into it, MIC hands it to programs
+MIC_PIPE_BYTES = 4096  # about 40 ms; a full pipe drops sound instead of gaining delay
 RATE = 48000
 FRAME = 960  # samples, 20 ms
 FRAME_BYTES = FRAME * 2 * 2  # stereo s16
@@ -48,17 +60,18 @@ def pactl(*args: str) -> str:
     ).stdout.strip()
 
 
-def unload_sink() -> None:
+def unload(*names: str) -> None:
     # Newest first: SINK without its TAP would play on the speakers.
     for line in reversed(pactl("list", "short", "modules").splitlines()):
-        if f"sink_name={SINK}" in line:
-            pactl("unload-module", line.split()[0])
+        words = line.split()
+        if any(f"{kind}_name={name}" in words for name in names for kind in ("sink", "source")):
+            pactl("unload-module", words[0])
 
 
 @contextmanager
 def virtual_sink():
     """Make a silent output device the default one, and undo that on exit."""
-    unload_sink()  # left over from a crash
+    unload(SINK, TAP)  # left over from a crash
     previous = pactl("get-default-sink")
     try:
         pactl(
@@ -83,7 +96,33 @@ def virtual_sink():
         # Leave the default alone if the user picked another one meanwhile.
         if pactl("get-default-sink") == SINK and previous:
             subprocess.run(["pactl", "set-default-sink", previous])
-        unload_sink()
+        unload(SINK, TAP)
+
+
+@contextmanager
+def virtual_microphone():
+    """An input device for programs. Silent until a phone lends its microphone."""
+    unload(MIC, MIC_TAP)  # left over from a crash
+    try:
+        pactl(
+            "load-module",
+            "module-null-sink",
+            f"sink_name={MIC_TAP}",
+            f"rate={RATE}",
+            "channels=1",
+            "channel_map=mono",
+            "sink_properties=device.description=wifi-aux-microphone-internal",
+        )
+        pactl(
+            "load-module",
+            "module-remap-source",
+            f"source_name={MIC}",
+            f"master={MIC_TAP}.monitor",
+            "source_properties=device.description=wifi-aux-microphone",
+        )
+        yield
+    finally:
+        unload(MIC, MIC_TAP)
 
 
 def announce_delay(ms: int) -> None:
@@ -110,6 +149,30 @@ def reveal_host(sdp: str, ip: str) -> str:
     Resolving that name needs multicast, which often fails over WLAN.
     """
     return re.sub(r"\S+\.local(?= \d+ typ host)", ip, sdp)
+
+
+async def answer(request: web.Request, pc: RTCPeerConnection) -> web.Response:
+    """Accept the phone's offer, or close the connection."""
+    try:
+        try:
+            body = await request.json()
+            sdp = reveal_host(body["sdp"], request.remote)
+            offer = RTCSessionDescription(sdp=sdp, type=body["type"])
+        except (ValueError, KeyError, TypeError):
+            raise web.HTTPBadRequest(text="expected JSON with sdp and type")
+        await pc.setRemoteDescription(offer)
+        await pc.setLocalDescription(await pc.createAnswer())
+    except Exception:
+        await pc.close()
+        raise
+    return web.json_response(
+        {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type}
+    )
+
+
+def lan_connection() -> RTCPeerConnection:
+    # No STUN server: everything stays on the LAN.
+    return RTCPeerConnection(RTCConfiguration(iceServers=[]))
 
 
 class KeepAwake:
@@ -207,16 +270,9 @@ class Broadcaster:
             await recorder.wait()
 
     async def offer(self, request: web.Request) -> web.Response:
-        try:
-            body = await request.json()
-            sdp = reveal_host(body["sdp"], request.remote)
-            offer = RTCSessionDescription(sdp=sdp, type=body["type"])
-        except (ValueError, KeyError, TypeError):
-            raise web.HTTPBadRequest(text="expected JSON with sdp and type")
-
-        # No STUN server: everything stays on the LAN.
-        pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        pc = lan_connection()
         track = PhoneTrack()
+        pc.addTrack(track)
 
         @pc.on("connectionstatechange")
         async def on_state() -> None:
@@ -227,18 +283,89 @@ class Broadcaster:
                 self.phones.pop(pc, None)
                 await pc.close()
 
-        try:
-            pc.addTrack(track)
-            await pc.setRemoteDescription(offer)
-            await pc.setLocalDescription(await pc.createAnswer())
-        except Exception:
-            await pc.close()
-            raise
-        answer = pc.localDescription
-        return web.json_response({"sdp": answer.sdp, "type": answer.type})
+        return await answer(request, pc)
 
     async def close(self) -> None:
         await asyncio.gather(*(pc.close() for pc in list(self.phones)))
+
+
+class Microphone:
+    """Plays the phones' microphones into MIC, the default input while one is on."""
+
+    def __init__(self) -> None:
+        self.phones: set[RTCPeerConnection] = set()
+        self.playing: set[asyncio.Task] = set()
+        self.previous = ""
+
+    async def offer(self, request: web.Request) -> web.Response:
+        pc = lan_connection()
+
+        @pc.on("track")
+        def on_track(track: MediaStreamTrack) -> None:
+            if track.kind == "audio":
+                task = asyncio.create_task(self.play(track))
+                self.playing.add(task)
+                task.add_done_callback(self.playing.discard)
+
+        @pc.on("connectionstatechange")
+        async def on_state() -> None:
+            print(f"{request.remote} microphone: {pc.connectionState}", flush=True)
+            if pc.connectionState == "connected":
+                self.add(pc)
+            elif pc.connectionState in ("failed", "closed"):
+                self.remove(pc)
+                await pc.close()
+
+        return await answer(request, pc)
+
+    def add(self, pc: RTCPeerConnection) -> None:
+        if not self.phones:
+            self.previous = pactl("get-default-source")
+            pactl("set-default-source", MIC)
+        self.phones.add(pc)
+
+    def remove(self, pc: RTCPeerConnection) -> None:
+        if pc not in self.phones:
+            return
+        self.phones.remove(pc)
+        # Leave the default alone if the user picked another one meanwhile.
+        if not self.phones and self.previous and pactl("get-default-source") == MIC:
+            subprocess.run(["pactl", "set-default-source", self.previous])
+
+    async def play(self, track: MediaStreamTrack) -> None:
+        player = await asyncio.create_subprocess_exec(
+            "pacat",
+            "--playback",
+            "--raw",
+            f"--device={MIC_TAP}",
+            "--format=s16le",
+            f"--rate={RATE}",
+            "--channels=1",
+            "--latency-msec=20",
+            stdin=subprocess.PIPE,
+        )
+        pipe = player.stdin.transport
+        fcntl.fcntl(pipe.get_extra_info("pipe"), fcntl.F_SETPIPE_SZ, MIC_PIPE_BYTES)
+        to_mono = av.AudioResampler(format="s16", layout="mono", rate=RATE)
+        try:
+            while player.returncode is None:
+                for frame in to_mono.resample(await track.recv()):
+                    if pipe.get_write_buffer_size() == 0:
+                        player.stdin.write(bytes(frame.planes[0])[: frame.samples * 2])
+        except MediaStreamError:
+            pass  # the phone hung up
+        finally:
+            if player.returncode is None:
+                player.terminate()
+            await player.wait()
+
+    async def close(self) -> None:
+        for pc in list(self.phones):
+            self.remove(pc)
+            await pc.close()
+        for task in list(self.playing):
+            task.cancel()
+        await asyncio.gather(*self.playing, return_exceptions=True)
 
 
 def lan_ip() -> str:
@@ -250,14 +377,55 @@ def lan_ip() -> str:
             return "127.0.0.1"
 
 
+def https(ip: str) -> ssl.SSLContext:
+    """Browsers only give the microphone to HTTPS pages, so sign a certificate ourselves.
+
+    It is kept, so the phone has to accept it only once.
+    """
+    path = CERTS / f"{ip}.pem"
+    if not path.exists():
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "wifi-aux")])
+        now = datetime.now(timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(days=1))
+            .not_valid_after(now + timedelta(days=3650))
+            .add_extension(
+                x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(ip))]),
+                critical=False,
+            )
+            .sign(key, hashes.SHA256())
+        )
+        CERTS.mkdir(mode=0o700, exist_ok=True)
+        path.touch(mode=0o600)
+        path.write_bytes(
+            key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+            + cert.public_bytes(serialization.Encoding.PEM)
+        )
+    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    context.load_cert_chain(path)
+    return context
+
+
 async def index(_: web.Request) -> web.FileResponse:
     return web.FileResponse(BUILD / "index.html")
 
 
 async def serve(port: int, bitrate: int, hum_db: float, source: str) -> None:
     broadcaster = Broadcaster(bitrate, hum_db)
+    microphone = Microphone()
     app = web.Application()
     app.router.add_post("/offer", broadcaster.offer)
+    app.router.add_post("/microphone", microphone.offer)
     app.router.add_post("/delay", delay)
     app.router.add_get("/", index)
     app.router.add_static("/", BUILD)
@@ -271,8 +439,11 @@ async def serve(port: int, bitrate: int, hum_db: float, source: str) -> None:
     audio = asyncio.create_task(broadcaster.run(source))
     stopped = asyncio.create_task(stop.wait())
     try:
+        ip = lan_ip()
         await web.TCPSite(runner, port=port).start()
-        url = f"http://{lan_ip()}:{port}"
+        # The page expects HTTPS one port up.
+        await web.TCPSite(runner, port=port + 1, ssl_context=https(ip)).start()
+        url = f"http://{ip}:{port}"
         segno.make(url).terminal(compact=True)
         print(f"Open on the phone: {url}\nCtrl+C stops.", flush=True)
         await asyncio.wait({audio, stopped}, return_when=asyncio.FIRST_COMPLETED)
@@ -283,12 +454,15 @@ async def serve(port: int, bitrate: int, hum_db: float, source: str) -> None:
         stopped.cancel()
         await asyncio.gather(audio, stopped, return_exceptions=True)
         await broadcaster.close()
+        await microphone.close()
         await runner.cleanup()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument(
+        "--port", type=int, default=8765, help="the microphone page uses the next one too"
+    )
     parser.add_argument("--bitrate", type=int, default=256, help="kbit/s")
     parser.add_argument(
         "--hum",
@@ -309,11 +483,12 @@ def main() -> None:
     if not (BUILD / "index.html").exists():
         parser.error("web page not built, run: pnpm -C web install && pnpm -C web build")
 
-    if args.source:
-        asyncio.run(serve(args.port, args.bitrate * 1000, args.hum, args.source))
-    else:
-        with virtual_sink() as source:
-            asyncio.run(serve(args.port, args.bitrate * 1000, args.hum, source))
+    with virtual_microphone():
+        if args.source:
+            asyncio.run(serve(args.port, args.bitrate * 1000, args.hum, args.source))
+        else:
+            with virtual_sink() as source:
+                asyncio.run(serve(args.port, args.bitrate * 1000, args.hum, source))
 
 
 if __name__ == "__main__":

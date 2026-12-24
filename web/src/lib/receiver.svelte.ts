@@ -1,3 +1,5 @@
+import { exchange } from '#lib/webrtc.ts';
+
 export type Status = 'off' | 'connecting' | 'playing' | 'lost';
 
 const RETRY_MS = 2000;
@@ -9,14 +11,6 @@ const DELAY_STEP_MS = 25;
 function askForStereo(sdp: string): string {
 	const payload = sdp.match(/a=rtpmap:(\d+) opus\/48000/i)?.[1];
 	return payload ? sdp.replace(`a=fmtp:${payload} `, `a=fmtp:${payload} stereo=1;`) : sdp;
-}
-
-function iceGathered(pc: RTCPeerConnection): Promise<void> {
-	return new Promise((resolve) => {
-		const check = () => pc.iceGatheringState === 'complete' && resolve();
-		pc.addEventListener('icegatheringstatechange', check);
-		check();
-	});
 }
 
 export class Receiver {
@@ -75,7 +69,8 @@ export class Receiver {
 			this.#audio.play().catch((e: Error) => {
 				if (!isCurrent() || e.name === 'AbortError') return;
 				this.stop();
-				this.error = e.message;
+				// Browsers may refuse to start sound before the first tap.
+				if (e.name !== 'NotAllowedError') this.error = e.message;
 			});
 		};
 		pc.onconnectionstatechange = () => {
@@ -93,16 +88,7 @@ export class Receiver {
 
 		try {
 			pc.addTransceiver('audio', { direction: 'recvonly' });
-			const offer = await pc.createOffer();
-			await pc.setLocalDescription({ type: 'offer', sdp: askForStereo(offer.sdp ?? '') });
-			await iceGathered(pc);
-			const response = await fetch('/offer', {
-				method: 'POST',
-				headers: { 'content-type': 'application/json' },
-				body: JSON.stringify(pc.localDescription)
-			});
-			if (!response.ok) throw new Error(`PC answered ${response.status}`);
-			const answer = await response.json();
+			const answer = await exchange(pc, '/offer', askForStereo);
 			if (isCurrent()) await pc.setRemoteDescription(answer);
 		} catch (e) {
 			if (isCurrent()) this.#lost(e instanceof Error ? e.message : String(e));

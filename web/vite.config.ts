@@ -15,5 +15,5 @@ export default defineConfig({
 			adapter: adapter()
 		})
 	],
-	server: { proxy: { '/offer': 'http://localhost:8765', '/delay': 'http://localhost:8765' } }
+	server: { proxy: { '/offer': 'http://localhost:8765', '/microphone': 'http://localhost:8765', '/delay': 'http://localhost:8765' } }
 });

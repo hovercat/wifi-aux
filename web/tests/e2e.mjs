@@ -16,7 +16,10 @@ try {
 	const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
 	page.on('pageerror', (e) => console.log('page error:', e.message));
 	await page.goto(url);
-	await page.getByRole('button', { name: 'Start' }).click();
+	// Sound starts by itself where the browser allows it.
+	await page.waitForTimeout(1500);
+	const start = page.getByRole('button', { name: 'Start' });
+	if (await start.isVisible()) await start.click();
 	await page.getByText('Playing').waitFor({ timeout: 15000 });
 	await page.waitForTimeout(3000);
 	const heard = await page.evaluate(async () => {
