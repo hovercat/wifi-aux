@@ -1,12 +1,28 @@
 # Hear your PC on Bluetooth headphones, through your phone
 
-Your PC has no Bluetooth, but your phone does? **wifi-aux** is an aux cable over WiFi:
+Your PC has no Bluetooth, but your phone does? **wifi-aux** is an aux cable over WiFi.
 
-```
-PC  ── WiFi ──>  phone  ── Bluetooth ──>  headphones
+For example, it's late, you want to watch a film on the PC, and your headphones are paired with your phone:
+
+```text
+ PC                               Phone
+ +---------------------------+    +------------------+
+ | $ ./server.py             |    |                  |
+ |                           |    |     ( Stop )     |
+ |   █▀▀▀▀▀█ ▄▀ █▀▀▀▀▀█      |    |                  |
+ |   █ ███ █ ▀▄ █ ███ █      |    |     Playing      |
+ |   █ ▀▀▀ █ █▀ █ ▀▀▀ █   scan    |                  |
+ |   ▀▀▀▀▀▀▀ ▀▄ ▀▀▀▀▀▀▀   ------> |  Headphone delay |
+ |   ▀█▄▀ ▄▀█▄▀▄ ▀█▄█▀▄      |    |  ----o---------  |
+ |   █▀▀▀▀▀█ ▄█ ▀▄▀ ▄▀█      |    |                  |
+ |   █ ███ █ █▄▀▄█▀▄▀▄▀      |    |  [ Use phone as  |
+ |   ▀▀▀▀▀▀▀ ▀ ▀▀ ▀ ▀▀▀      |    |    microphone ]  |
+ +---------------------------+    +------------------+
+   the film plays silently          the sound goes to
+                                    your headphones
 ```
 
-Start it on the PC, scan the QR code with the phone, and you hear the PC. There is no app to install: the phone only opens a web page.
+There is no app to install: the phone only opens a web page.
 
 - **Videos stay in sync.** The picture waits for the sound, in players that support it.
 - **Your phone can be the PC's microphone.** It's off until you tap the button.
