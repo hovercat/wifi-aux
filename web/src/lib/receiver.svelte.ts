@@ -1,4 +1,4 @@
-import { connection, exchange, isPublic, post, WrongSecret } from '#lib/webrtc.ts';
+import { connection, exchange, isPublic, post, RECOVER_MS, WrongSecret } from '#lib/webrtc.ts';
 
 export type Status = 'off' | 'connecting' | 'playing' | 'lost';
 
@@ -82,7 +82,11 @@ export class Receiver {
 				this.status = 'playing';
 				this.error = '';
 				this.#watchDelay(pc);
-			} else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
+			} else if (pc.connectionState === 'disconnected') {
+				this.error = 'Weak connection, waiting for sound…';
+				clearTimeout(this.#timeout);
+				this.#timeout = setTimeout(() => this.#lost('Connection lost'), RECOVER_MS);
+			} else if (pc.connectionState === 'failed') {
 				this.#lost('Connection lost');
 			}
 		};

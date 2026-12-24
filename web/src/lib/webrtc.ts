@@ -2,6 +2,8 @@
 const STUN = 'stun:stun.cloudflare.com:3478';
 /** A blocked STUN server must not hold up the addresses that are already known. */
 const GATHER_MS = 3000;
+/** WebRTC often recovers from a gap by itself, much faster than a new connection. */
+export const RECOVER_MS = 15000;
 
 /** `server.py --public` puts a secret into its link. On the LAN there is none. */
 function secret(): string {

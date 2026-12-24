@@ -1,4 +1,4 @@
-import { connection, exchange, report } from '#lib/webrtc.ts';
+import { connection, exchange, RECOVER_MS, report } from '#lib/webrtc.ts';
 
 const RETRY_MS = 2000;
 
@@ -10,6 +10,7 @@ export class Microphone {
 	#stream: MediaStream | null = null;
 	#pc: RTCPeerConnection | null = null;
 	#retry: ReturnType<typeof setTimeout> | undefined;
+	#timeout: ReturnType<typeof setTimeout> | undefined;
 
 	/** Makes the browser ask for permission. */
 	async start() {
@@ -52,10 +53,13 @@ export class Microphone {
 		};
 		pc.onconnectionstatechange = () => {
 			if (!isCurrent()) return;
+			clearTimeout(this.#timeout);
 			if (pc.connectionState === 'connected') {
 				this.status = 'on';
 				this.error = '';
-			} else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
+			} else if (pc.connectionState === 'disconnected') {
+				this.#timeout = setTimeout(() => lost('Connection lost'), RECOVER_MS);
+			} else if (pc.connectionState === 'failed') {
 				lost('Connection lost');
 			}
 		};
@@ -70,6 +74,7 @@ export class Microphone {
 
 	#disconnect() {
 		clearTimeout(this.#retry);
+		clearTimeout(this.#timeout);
 		const pc = this.#pc;
 		this.#pc = null;
 		pc?.close();
