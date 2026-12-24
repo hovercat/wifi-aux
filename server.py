@@ -27,9 +27,12 @@ from aiortc import (
 
 BUILD = Path(__file__).parent / "web" / "build"
 SINK = "weeb_dongle"
+TAP = f"{SINK}_tap"  # swallows the sound that SINK passes on; recorded from here
 RATE = 48000
 FRAME = 960  # samples, 20 ms
 FRAME_BYTES = FRAME * 2 * 2  # stereo s16
+CAPTURE_MS = 40  # recorder latency plus one frame
+MAX_DELAY_MS = 2000
 MAX_QUEUED = 5  # packets; a slow phone loses audio instead of gaining delay
 
 
@@ -40,7 +43,8 @@ def pactl(*args: str) -> str:
 
 
 def unload_sink() -> None:
-    for line in pactl("list", "short", "modules").splitlines():
+    # Newest first: SINK without its TAP would play on the speakers.
+    for line in reversed(pactl("list", "short", "modules").splitlines()):
         if f"sink_name={SINK}" in line:
             pactl("unload-module", line.split()[0])
 
@@ -50,22 +54,48 @@ def virtual_sink():
     """Make a silent output device the default one, and undo that on exit."""
     unload_sink()  # left over from a crash
     previous = pactl("get-default-sink")
-    pactl(
-        "load-module",
-        "module-null-sink",
-        f"sink_name={SINK}",
-        f"rate={RATE}",
-        "channels=2",
-        "sink_properties=device.description=weeb-dongle",
-    )
     try:
+        pactl(
+            "load-module",
+            "module-null-sink",
+            f"sink_name={TAP}",
+            f"rate={RATE}",
+            "channels=2",
+            "sink_properties=device.description=weeb-dongle-internal",
+        )
+        # A null sink can't announce a delay, a remap sink can.
+        pactl(
+            "load-module",
+            "module-remap-sink",
+            f"sink_name={SINK}",
+            f"master={TAP}",
+            "sink_properties=device.description=weeb-dongle",
+        )
         pactl("set-default-sink", SINK)
-        yield f"{SINK}.monitor"
+        yield f"{TAP}.monitor"
     finally:
         # Leave the default alone if the user picked another one meanwhile.
         if pactl("get-default-sink") == SINK and previous:
             subprocess.run(["pactl", "set-default-sink", previous])
         unload_sink()
+
+
+def announce_delay(ms: int) -> None:
+    """Tell players how late the sound is heard, so they hold back the picture."""
+    subprocess.run(
+        ["pw-cli", "set-param", SINK, "ProcessLatency", f"{{ ns = {ms * 1_000_000} }}"],
+        check=True,
+        capture_output=True,
+    )
+
+
+async def delay(request: web.Request) -> web.Response:
+    try:
+        ms = int((await request.json())["ms"])
+    except (ValueError, KeyError, TypeError):
+        raise web.HTTPBadRequest(text="expected JSON with ms")
+    announce_delay(min(max(ms, 0) + CAPTURE_MS, MAX_DELAY_MS))
+    return web.Response(status=204)
 
 
 def reveal_host(sdp: str, ip: str) -> str:
@@ -189,6 +219,7 @@ async def serve(port: int, bitrate: int, source: str) -> None:
     broadcaster = Broadcaster(bitrate)
     app = web.Application()
     app.router.add_post("/offer", broadcaster.offer)
+    app.router.add_post("/delay", delay)
     app.router.add_get("/", index)
     app.router.add_static("/", BUILD)
     runner = web.AppRunner(app)

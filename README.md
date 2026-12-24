@@ -11,11 +11,13 @@ pnpm -C web install && pnpm -C web build   # once, and after changes in web/
 
 Scan the QR code, tap Start. While it runs, the PC has an output device called "weeb-dongle" which is the default; the PC speakers stay silent. Ctrl+C restores the old default.
 
-- `--source @DEFAULT_MONITOR@`: no virtual device, PC speakers keep playing too
+**Video sync:** the phone reports how late its sound is, and players that honour the output's latency hold back the picture. The phone can't measure Bluetooth, so set "Headphone delay" on the page once by eye.
+
+- `--source @DEFAULT_MONITOR@`: no virtual device, PC speakers keep playing too, no video sync
 - `--bitrate 256`: Opus bitrate in kbit/s
 - `--port 8765`
 
-Needs `uv`, `pnpm`, and `pactl`/`parec` (PulseAudio or pipewire-pulse).
+Needs `uv`, `pnpm`, and PipeWire with `pactl`, `parec` and `pw-cli`.
 
 There is no password: anyone on the LAN who opens the page hears the PC.
 
@@ -25,5 +27,5 @@ There is no password: anyone on the LAN who opens the page hears the PC.
 
 ## Develop
 
-- `pnpm -C web dev --host` proxies `/offer` to a running `server.py`.
+- `pnpm -C web dev --host` proxies `/offer` and `/delay` to a running `server.py`.
 - `node web/tests/e2e.mjs http://<lan-ip>:8765` plays test tones and checks what a browser receives. Needs `ffmpeg`, `paplay` and Chromium (`CHROMIUM=/usr/bin/chromium`).

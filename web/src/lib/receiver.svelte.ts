@@ -2,6 +2,8 @@ export type Status = 'off' | 'connecting' | 'playing' | 'lost';
 
 const RETRY_MS = 2000;
 const TIMEOUT_MS = 8000;
+/** Smaller changes are not worth making the video jump. */
+const DELAY_STEP_MS = 25;
 
 /** Browsers decode Opus as mono unless the receiver asks for stereo. */
 function askForStereo(sdp: string): string {
@@ -25,19 +27,28 @@ export class Receiver {
 
 	#audio: HTMLAudioElement;
 	#bufferMs: number;
+	#headphoneMs: number;
+	#announced: number | null = null;
 	#pc: RTCPeerConnection | null = null;
 	#retry: ReturnType<typeof setTimeout> | undefined;
 	#timeout: ReturnType<typeof setTimeout> | undefined;
 	#stats: ReturnType<typeof setInterval> | undefined;
 
-	constructor(audio: HTMLAudioElement, bufferMs: number) {
+	constructor(audio: HTMLAudioElement, bufferMs: number, headphoneMs: number) {
 		this.#audio = audio;
 		this.#bufferMs = bufferMs;
+		this.#headphoneMs = headphoneMs;
 	}
 
 	set bufferMs(ms: number) {
 		this.#bufferMs = ms;
 		this.#applyBuffer();
+	}
+
+	set headphoneMs(ms: number) {
+		this.#headphoneMs = ms;
+		this.#announced = null;
+		this.#announceDelay();
 	}
 
 	start() {
@@ -110,6 +121,7 @@ export class Receiver {
 		clearTimeout(this.#timeout);
 		clearInterval(this.#stats);
 		this.delay = null;
+		this.#announced = null;
 		const pc = this.#pc;
 		this.#pc = null;
 		pc?.close();
@@ -120,6 +132,19 @@ export class Receiver {
 		for (const receiver of this.#pc?.getReceivers() ?? []) {
 			if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = this.#bufferMs;
 		}
+	}
+
+	/** Lets the PC hold back the video until the sound is heard here. */
+	#announceDelay() {
+		if (this.delay === null) return;
+		const ms = this.delay + this.#headphoneMs;
+		if (this.#announced !== null && Math.abs(ms - this.#announced) < DELAY_STEP_MS) return;
+		this.#announced = ms;
+		fetch('/delay', {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ ms })
+		}).catch(() => (this.#announced = null));
 	}
 
 	#watchDelay(pc: RTCPeerConnection) {
@@ -134,6 +159,7 @@ export class Receiver {
 				const count = s.jitterBufferEmittedCount - lastCount;
 				if (count > 0) {
 					this.delay = Math.round(((s.jitterBufferDelay - lastDelay) / count) * 1000);
+					this.#announceDelay();
 				}
 				lastDelay = s.jitterBufferDelay;
 				lastCount = s.jitterBufferEmittedCount;

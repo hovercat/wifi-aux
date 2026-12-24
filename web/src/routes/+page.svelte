@@ -12,11 +12,13 @@
 	let audio: HTMLAudioElement;
 	let receiver = $state.raw<Receiver>();
 	let buffer = $state(60);
+	let headphones = $state(200);
 	let status = $derived(receiver?.status ?? 'off');
 
 	onMount(() => {
 		buffer = Number(localStorage.getItem('buffer') ?? buffer);
-		const r = new Receiver(audio, buffer);
+		headphones = Number(localStorage.getItem('headphones') ?? headphones);
+		const r = new Receiver(audio, buffer, headphones);
 		receiver = r;
 		if ('mediaSession' in navigator) {
 			navigator.mediaSession.metadata = new MediaMetadata({ title: 'PC sound', artist: 'weeb-dongle' });
@@ -34,6 +36,11 @@
 	function saveBuffer() {
 		localStorage.setItem('buffer', String(buffer));
 		if (receiver) receiver.bufferMs = buffer;
+	}
+
+	function saveHeadphones() {
+		localStorage.setItem('headphones', String(headphones));
+		if (receiver) receiver.headphoneMs = headphones;
 	}
 </script>
 
@@ -70,5 +77,14 @@
 			Raise it if the sound stutters.
 			{#if receiver?.delay != null}Measured: {receiver.delay} ms.{/if}
 		</span>
+	</label>
+
+	<label class="flex w-full max-w-sm flex-col gap-3">
+		<span class="flex justify-between">
+			<span>Headphone delay</span>
+			<span class="tabular-nums">{headphones} ms</span>
+		</span>
+		<input type="range" min="0" max="800" step="10" bind:value={headphones} onchange={saveHeadphones} class="h-8 accent-pink-500" />
+		<span class="text-sm text-neutral-400">Raise it if the sound comes after the picture, lower it if before.</span>
 	</label>
 </main>
