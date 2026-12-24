@@ -1,9 +1,11 @@
-import { exchange } from '#lib/webrtc.ts';
+import { connection, exchange, isPublic, post, WrongSecret } from '#lib/webrtc.ts';
 
 export type Status = 'off' | 'connecting' | 'playing' | 'lost';
 
 const RETRY_MS = 2000;
 const TIMEOUT_MS = 8000;
+/** Over the internet, both sides first ask for their address. */
+const PUBLIC_TIMEOUT_MS = 20000;
 /** Smaller changes are not worth making the video jump. */
 const DELAY_STEP_MS = 25;
 
@@ -59,7 +61,7 @@ export class Receiver {
 	async #connect() {
 		this.#disconnect();
 		this.status = this.status === 'lost' ? 'lost' : 'connecting';
-		const pc = new RTCPeerConnection();
+		const pc = connection();
 		this.#pc = pc;
 		const isCurrent = () => this.#pc === pc;
 
@@ -84,14 +86,21 @@ export class Receiver {
 				this.#lost('Connection lost');
 			}
 		};
-		this.#timeout = setTimeout(() => this.#lost('No answer from the PC'), TIMEOUT_MS);
+		this.#timeout = setTimeout(
+			() => this.#lost('No answer from the PC'),
+			isPublic() ? PUBLIC_TIMEOUT_MS : TIMEOUT_MS
+		);
 
 		try {
 			pc.addTransceiver('audio', { direction: 'recvonly' });
 			const answer = await exchange(pc, '/offer', askForStereo);
 			if (isCurrent()) await pc.setRemoteDescription(answer);
 		} catch (e) {
-			if (isCurrent()) this.#lost(e instanceof Error ? e.message : String(e));
+			if (!isCurrent()) return;
+			if (e instanceof WrongSecret) {
+				this.stop(); // trying again can't help
+				this.error = e.message;
+			} else this.#lost(e instanceof Error ? e.message : String(e));
 		}
 	}
 
@@ -126,11 +135,7 @@ export class Receiver {
 		const ms = this.delay + this.#headphoneMs;
 		if (this.#announced !== null && Math.abs(ms - this.#announced) < DELAY_STEP_MS) return;
 		this.#announced = ms;
-		fetch('/delay', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({ ms })
-		}).catch(() => (this.#announced = null));
+		post('/delay', { ms }).catch(() => (this.#announced = null));
 	}
 
 	#watchDelay(pc: RTCPeerConnection) {

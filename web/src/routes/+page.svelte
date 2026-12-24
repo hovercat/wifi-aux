@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { Microphone } from '#lib/microphone.svelte.ts';
 	import { Receiver, type Status } from '#lib/receiver.svelte.ts';
+	import { isPublic } from '#lib/webrtc.ts';
 
 	const labels: Record<Status, string> = {
 		off: 'Off',
@@ -13,11 +14,13 @@
 	let audio: HTMLAudioElement;
 	let receiver = $state.raw<Receiver>();
 	const microphone = new Microphone();
+	let mayLendMicrophone = $state(true);
 	let buffer = $state(60);
 	let headphones = $state(200);
 	let status = $derived(receiver?.status ?? 'off');
 
 	onMount(() => {
+		mayLendMicrophone = !isPublic();
 		buffer = Number(localStorage.getItem('buffer') ?? buffer);
 		headphones = Number(localStorage.getItem('headphones') ?? headphones);
 		const r = new Receiver(audio, buffer, headphones);
@@ -61,6 +64,9 @@
 	}
 </script>
 
+<!-- Scanning a new QR code only changes the part after the #, which doesn't reload the page. -->
+<svelte:window onhashchange={() => receiver?.start()} />
+
 <svelte:head><title>wifi-aux</title></svelte:head>
 
 <audio bind:this={audio}></audio>
@@ -84,29 +90,31 @@
 		{/if}
 	</div>
 
-	<div class="flex w-full max-w-sm flex-col gap-3">
-		<button
-			onclick={toggleMicrophone}
-			aria-pressed={microphone.status !== 'off'}
-			class={[
-				'rounded-full px-6 py-4 text-lg font-semibold transition-colors focus-visible:outline-4 focus-visible:outline-offset-4 focus-visible:outline-white',
-				microphone.status === 'off' ? 'bg-neutral-800 text-neutral-100' : 'bg-pink-500 text-neutral-950'
-			]}
-		>
-			{microphone.status === 'off' ? 'Use phone as microphone' : 'Turn microphone off'}
-		</button>
-		<span class="text-sm text-neutral-400" role="status">
-			{#if microphone.error}
-				{microphone.error}
-			{:else if microphone.status === 'on'}
-				The PC hears you.
-			{:else if microphone.status === 'connecting'}
-				Waiting for your permission or the PC…
-			{:else}
-				Microphone is off.
-			{/if}
-		</span>
-	</div>
+	{#if mayLendMicrophone}
+		<div class="flex w-full max-w-sm flex-col gap-3">
+			<button
+				onclick={toggleMicrophone}
+				aria-pressed={microphone.status !== 'off'}
+				class={[
+					'rounded-full px-6 py-4 text-lg font-semibold transition-colors focus-visible:outline-4 focus-visible:outline-offset-4 focus-visible:outline-white',
+					microphone.status === 'off' ? 'bg-neutral-800 text-neutral-100' : 'bg-pink-500 text-neutral-950'
+				]}
+			>
+				{microphone.status === 'off' ? 'Use phone as microphone' : 'Turn microphone off'}
+			</button>
+			<span class="text-sm text-neutral-400" role="status">
+				{#if microphone.error}
+					{microphone.error}
+				{:else if microphone.status === 'on'}
+					The PC hears you.
+				{:else if microphone.status === 'connecting'}
+					Waiting for your permission or the PC…
+				{:else}
+					Microphone is off.
+				{/if}
+			</span>
+		</div>
+	{/if}
 
 	<label class="flex w-full max-w-sm flex-col gap-3">
 		<span class="flex justify-between">

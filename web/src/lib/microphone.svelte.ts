@@ -1,4 +1,4 @@
-import { exchange, report } from '#lib/webrtc.ts';
+import { connection, exchange, report } from '#lib/webrtc.ts';
 
 const RETRY_MS = 2000;
 
@@ -40,7 +40,7 @@ export class Microphone {
 	async #connect(stream: MediaStream) {
 		this.#disconnect();
 		this.status = 'connecting';
-		const pc = new RTCPeerConnection();
+		const pc = connection();
 		this.#pc = pc;
 		const isCurrent = () => this.#pc === pc;
 		const lost = (reason: string) => {

@@ -8,15 +8,18 @@
 import argparse
 import asyncio
 import fcntl
+import hmac
 import ipaddress
 import math
 import re
+import secrets
 import signal
 import socket
 import ssl
 import subprocess
+import sys
 from array import array
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
@@ -27,6 +30,7 @@ from aiohttp import web
 from aiortc import (
     MediaStreamTrack,
     RTCConfiguration,
+    RTCIceServer,
     RTCPeerConnection,
     RTCSessionDescription,
 )
@@ -51,6 +55,10 @@ SILENT = 33  # loudest sample that counts as silence, -60 dBFS
 HUM_AFTER_S = 60  # of silence, then again and again
 HUM_S = 1
 HUM_HZ = 30
+STUN = "stun:stun.cloudflare.com:3478"  # same in web/src/lib/webrtc.ts
+MAX_PUBLIC_PHONES = 10
+MAX_PUBLIC_BODY = 64 * 1024
+PUBLIC = web.AppKey("public", bool)
 MAX_QUEUED = 5  # packets; a slow phone loses audio instead of gaining delay
 
 
@@ -161,7 +169,9 @@ async def answer(request: web.Request, pc: RTCPeerConnection) -> web.Response:
     try:
         try:
             body = await request.json()
-            sdp = reveal_host(body["sdp"], request.remote)
+            sdp = body["sdp"]
+            if not request.app[PUBLIC]:  # there the caller is Tailscale, not the phone
+                sdp = reveal_host(sdp, request.remote)
             offer = RTCSessionDescription(sdp=sdp, type=body["type"])
         except (ValueError, KeyError, TypeError):
             raise web.HTTPBadRequest(text="expected JSON with sdp and type")
@@ -175,9 +185,16 @@ async def answer(request: web.Request, pc: RTCPeerConnection) -> web.Response:
     )
 
 
-def lan_connection() -> RTCPeerConnection:
-    # No STUN server: everything stays on the LAN.
-    return RTCPeerConnection(RTCConfiguration(iceServers=[]))
+def connection(public: bool) -> RTCPeerConnection:
+    # Without a STUN server everything stays on the LAN.
+    servers = [RTCIceServer(urls=STUN)] if public else []
+    return RTCPeerConnection(RTCConfiguration(iceServers=servers))
+
+
+def caller(request: web.Request) -> str:
+    if request.app[PUBLIC]:
+        return request.headers.get("X-Forwarded-For", "unknown")  # set by Tailscale
+    return request.remote
 
 
 class KeepAwake:
@@ -232,6 +249,7 @@ class Broadcaster:
     """Encodes the sound once and hands the packets to every phone."""
 
     def __init__(self, bitrate: int, hum_db: float) -> None:
+        self.connections: set[RTCPeerConnection] = set()  # also those still connecting
         self.phones: dict[RTCPeerConnection, PhoneTrack] = {}
         self.keep_awake = KeepAwake(hum_db)
         self.encoder = av.CodecContext.create("libopus", "w")
@@ -275,23 +293,32 @@ class Broadcaster:
             await recorder.wait()
 
     async def offer(self, request: web.Request) -> web.Response:
-        pc = lan_connection()
+        public = request.app[PUBLIC]
+        if public and len(self.connections) >= MAX_PUBLIC_PHONES:
+            raise web.HTTPServiceUnavailable(text="too many phones")
+        pc = connection(public)
+        self.connections.add(pc)
         track = PhoneTrack()
         pc.addTrack(track)
 
         @pc.on("connectionstatechange")
         async def on_state() -> None:
-            print(f"{request.remote}: {pc.connectionState}", flush=True)
+            print(f"{caller(request)}: {pc.connectionState}", flush=True)
             if pc.connectionState == "connected":
                 self.phones[pc] = track
             elif pc.connectionState in ("failed", "closed"):
                 self.phones.pop(pc, None)
+                self.connections.discard(pc)
                 await pc.close()
 
-        return await answer(request, pc)
+        try:
+            return await answer(request, pc)
+        except BaseException:
+            self.connections.discard(pc)
+            raise
 
     async def close(self) -> None:
-        await asyncio.gather(*(pc.close() for pc in list(self.phones)))
+        await asyncio.gather(*(pc.close() for pc in list(self.connections)))
 
 
 class Microphone:
@@ -303,7 +330,7 @@ class Microphone:
         self.previous = ""
 
     async def offer(self, request: web.Request) -> web.Response:
-        pc = lan_connection()
+        pc = connection(public=False)
 
         @pc.on("track")
         def on_track(track: MediaStreamTrack) -> None:
@@ -427,16 +454,100 @@ async def index(request: web.Request) -> web.StreamResponse:
     return web.FileResponse(BUILD / "index.html")
 
 
-async def serve(port: int, bitrate: int, hum_db: float, source: str) -> None:
-    broadcaster = Broadcaster(bitrate, hum_db)
-    microphone = Microphone()
+def lan_app(broadcaster: Broadcaster, microphone: Microphone) -> web.Application:
     app = web.Application()
+    app[PUBLIC] = False
     app.router.add_post("/offer", broadcaster.offer)
     app.router.add_post("/microphone", microphone.offer)
     app.router.add_post("/delay", delay)
     app.router.add_post("/problem", problem)
     app.router.add_get("/", index)
     app.router.add_static("/", BUILD)
+    return app
+
+
+def guard(secret: str):
+    """Everyone may load the page, but only the QR code's secret lets it do something."""
+    expected = f"Bearer {secret}".encode()
+
+    @web.middleware
+    async def check(request: web.Request, handler) -> web.StreamResponse:
+        given = request.headers.get("Authorization", "").encode(errors="replace")
+        if request.method not in ("GET", "HEAD") and not hmac.compare_digest(given, expected):
+            raise web.HTTPUnauthorized(text="wrong secret")
+        return await handler(request)
+
+    return check
+
+
+async def protect_page(request: web.Request, response: web.StreamResponse) -> None:
+    response.headers["Content-Security-Policy"] = "frame-ancestors 'none'; base-uri 'none'"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+
+
+def public_app(broadcaster: Broadcaster, secret: str) -> web.Application:
+    """For the internet: phones can only listen, so no microphone here."""
+
+    async def page(request: web.Request) -> web.FileResponse:
+        return web.FileResponse(BUILD / "index.html")
+
+    app = web.Application(middlewares=[guard(secret)], client_max_size=MAX_PUBLIC_BODY)
+    app[PUBLIC] = True
+    app.on_response_prepare.append(protect_page)
+    app.router.add_post("/offer", broadcaster.offer)
+    app.router.add_post("/delay", delay)
+    app.router.add_get("/", page)
+    app.router.add_static("/", BUILD)
+    return app
+
+
+def show(url: str) -> None:
+    segno.make(url).terminal(compact=True)
+    print(f"Open on the phone: {url}\nCtrl+C stops.", flush=True)
+
+
+class FunnelStopped(Exception):
+    pass
+
+
+async def funnel(port: int, secret: str) -> None:
+    """Put the port on the internet for as long as this runs."""
+    process = await asyncio.create_subprocess_exec(
+        # In the foreground, Tailscale closes the funnel when the command ends.
+        # setpriv ends the command even if this server gets killed.
+        *("setpriv", "--pdeathsig", "TERM"),
+        *("tailscale", "funnel", f"http://127.0.0.1:{port}"),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,  # Ctrl+C is for this server, which then ends the command
+    )
+    public = False
+    try:
+        async for line in process.stdout:
+            text = line.decode(errors="replace").rstrip()
+            url = re.match(r"https://[\w.-]+\.ts\.net", text)
+            if public and url:
+                # After the #, so browsers never send it along when they load the page.
+                show(f"{url[0]}/#{secret}")
+                public = False
+            elif "Available on the internet" in text:
+                public = True
+            elif text and not text.startswith(("|--", "Press Ctrl+C")):
+                print(f"tailscale: {text}", flush=True)
+        raise FunnelStopped("Tailscale closed the public link, see its message above.")
+    finally:
+        if process.returncode is None:
+            process.terminate()
+        await process.wait()
+
+
+async def serve(port: int, bitrate: int, hum_db: float, source: str, public: bool) -> None:
+    broadcaster = Broadcaster(bitrate, hum_db)
+    microphone = Microphone()
+    secret = secrets.token_urlsafe(16)
+    app = public_app(broadcaster, secret) if public else lan_app(broadcaster, microphone)
     runner = web.AppRunner(app)
     await runner.setup()
 
@@ -445,22 +556,25 @@ async def serve(port: int, bitrate: int, hum_db: float, source: str) -> None:
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
 
     audio = asyncio.create_task(broadcaster.run(source))
-    stopped = asyncio.create_task(stop.wait())
+    tasks = {audio, asyncio.create_task(stop.wait())}
     try:
-        ip = lan_ip()
-        await web.TCPSite(runner, port=port).start()
-        # HTTP sends browsers on to HTTPS, one port up.
-        await web.TCPSite(runner, port=port + 1, ssl_context=https(ip)).start()
-        url = f"https://{ip}:{port + 1}"
-        segno.make(url).terminal(compact=True)
-        print(f"Open on the phone: {url}\nCtrl+C stops.", flush=True)
-        await asyncio.wait({audio, stopped}, return_when=asyncio.FIRST_COMPLETED)
-        if audio.done():
-            audio.result()
+        if public:
+            # Only Tailscale on this PC can reach it, the LAN can't.
+            await web.TCPSite(runner, host="127.0.0.1", port=port).start()
+            tasks.add(asyncio.create_task(funnel(port, secret)))
+        else:
+            ip = lan_ip()
+            await web.TCPSite(runner, port=port).start()
+            # HTTP sends browsers on to HTTPS, one port up.
+            await web.TCPSite(runner, port=port + 1, ssl_context=https(ip)).start()
+            show(f"https://{ip}:{port + 1}")
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
     finally:
-        audio.cancel()
-        stopped.cancel()
-        await asyncio.gather(audio, stopped, return_exceptions=True)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await broadcaster.close()
         await microphone.close()
         await runner.cleanup()
@@ -485,18 +599,25 @@ def main() -> None:
         help="record this PulseAudio source instead of making a virtual output; "
         "@DEFAULT_MONITOR@ also keeps the PC speakers on",
     )
+    parser.add_argument(
+        "--public",
+        action="store_true",
+        help="let phones listen from any network, through Tailscale Funnel; "
+        "only the link in the QR code works, and only until the server stops",
+    )
     args = parser.parse_args()
     if args.hum > 0:
         parser.error("--hum can't be above 0")
     if not (BUILD / "index.html").exists():
         parser.error("web page not built, run: pnpm -C web install && pnpm -C web build")
 
-    with virtual_microphone():
-        if args.source:
-            asyncio.run(serve(args.port, args.bitrate * 1000, args.hum, args.source))
-        else:
-            with virtual_sink() as source:
-                asyncio.run(serve(args.port, args.bitrate * 1000, args.hum, source))
+    microphone = nullcontext() if args.public else virtual_microphone()
+    sink = nullcontext(args.source) if args.source else virtual_sink()
+    try:
+        with microphone, sink as source:
+            asyncio.run(serve(args.port, args.bitrate * 1000, args.hum, source, args.public))
+    except FunnelStopped as e:
+        sys.exit(str(e))
 
 
 if __name__ == "__main__":

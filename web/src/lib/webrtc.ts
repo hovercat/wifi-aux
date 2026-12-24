@@ -1,5 +1,39 @@
+/** Same in server.py. */
+const STUN = 'stun:stun.cloudflare.com:3478';
+/** A blocked STUN server must not hold up the addresses that are already known. */
+const GATHER_MS = 3000;
+
+/** `server.py --public` puts a secret into its link. On the LAN there is none. */
+function secret(): string {
+	return location.hash.slice(1);
+}
+
+export function isPublic(): boolean {
+	return secret() !== '';
+}
+
+export class WrongSecret extends Error {
+	constructor() {
+		super('This link no longer works. Scan the new QR code on the PC.');
+	}
+}
+
+export function connection(): RTCPeerConnection {
+	return new RTCPeerConnection({ iceServers: isPublic() ? [{ urls: STUN }] : [] });
+}
+
+export async function post(path: string, body: unknown): Promise<Response> {
+	const headers: Record<string, string> = { 'content-type': 'application/json' };
+	if (isPublic()) headers.authorization = `Bearer ${secret()}`;
+	const response = await fetch(path, { method: 'POST', headers, body: JSON.stringify(body) });
+	if (response.status === 401) throw new WrongSecret();
+	if (!response.ok) throw new Error(`PC answered ${response.status}`);
+	return response;
+}
+
 function iceGathered(pc: RTCPeerConnection): Promise<void> {
 	return new Promise((resolve) => {
+		setTimeout(resolve, GATHER_MS);
 		const check = () => pc.iceGatheringState === 'complete' && resolve();
 		pc.addEventListener('icegatheringstatechange', check);
 		check();
@@ -15,13 +49,7 @@ export async function exchange(
 	const offer = await pc.createOffer();
 	await pc.setLocalDescription({ type: 'offer', sdp: adjust(offer.sdp ?? '') });
 	await iceGathered(pc);
-	const response = await fetch(path, {
-		method: 'POST',
-		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify(pc.localDescription)
-	});
-	if (!response.ok) throw new Error(`PC answered ${response.status}`);
-	return response.json();
+	return (await post(path, pc.localDescription)).json();
 }
 
 /** Shows a problem in the PC's terminal, since phones hide their console. */
