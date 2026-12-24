@@ -9,10 +9,12 @@ import argparse
 import asyncio
 import fcntl
 import hmac
+import io
 import ipaddress
 import math
 import re
 import secrets
+import shutil
 import signal
 import socket
 import ssl
@@ -58,6 +60,9 @@ HUM_S = 1
 HUM_HZ = 30
 STUN = "stun:stun.cloudflare.com:3478"  # same in web/src/lib/webrtc.ts
 MAX_PUBLIC_PHONES = 10
+PATH_CHECK_S = 3
+END_S = 2
+FUNNEL_WAIT_S = 5
 MAX_PUBLIC_BODY = 64 * 1024
 TAILSCALE = [ipaddress.ip_network(n) for n in ("100.64.0.0/10", "fd7a:115c:a1e0::/48")]
 PUBLIC = web.AppKey("public", bool)
@@ -135,6 +140,16 @@ def virtual_microphone():
         unload(MIC, MIC_TAP)
 
 
+async def end(process: asyncio.subprocess.Process) -> None:
+    if process.returncode is None:
+        process.terminate()
+    try:
+        await asyncio.wait_for(process.wait(), END_S)
+    except TimeoutError:
+        process.kill()  # parec can hang when its sound device is gone
+        await process.wait()
+
+
 def announce_delay(ms: int) -> None:
     """Tell players how late the sound is heard, so they hold back the picture."""
     subprocess.run(
@@ -166,17 +181,46 @@ def reveal_host(sdp: str, ip: str) -> str:
     return re.sub(r"\S+\.local(?= \d+ typ host)", ip, sdp)
 
 
+def with_gateway(sdp: str) -> str:
+    """If the PC is in the phone's hotspot, the phone is the gateway. It can't tell us itself:
+
+    browsers hide its address there, and only offer the one from the mobile network.
+    """
+    gateway = default_gateway()
+    if not gateway:
+        return sdp
+    lines = []
+    for line in sdp.splitlines(keepends=True):
+        lines.append(line)
+        if line.startswith("a=candidate:") and reveal_host(line, gateway) != line:
+            lines.append(reveal_host(line, gateway))
+    return "".join(lines)
+
+
+def default_gateway() -> str | None:
+    for line in Path("/proc/net/route").read_text().splitlines()[1:]:
+        _, destination, gateway, *_ = line.split()
+        if destination == "00000000" and gateway != "00000000":
+            return socket.inet_ntoa(int(gateway, 16).to_bytes(4, sys.byteorder))
+    return None
+
+
+def is_tailscale(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False  # a hidden .local name
+    return any(ip in network for network in TAILSCALE)
+
+
 def without_tailscale(sdp: str) -> str:
     """Leave out Tailscale's addresses, so the sound takes the WiFi or the internet directly."""
 
     def keep(line: str) -> bool:
         if not line.startswith("a=candidate:"):
             return True
-        try:
-            ip = ipaddress.ip_address(line.split()[4])
-        except (ValueError, IndexError):
-            return True  # a hidden .local name
-        return not any(ip in network for network in TAILSCALE)
+        words = line.split()
+        return len(words) < 5 or not is_tailscale(words[4])
 
     return "".join(line for line in sdp.splitlines(keepends=True) if keep(line))
 
@@ -192,27 +236,42 @@ def is_local(address: str) -> bool:
     return False
 
 
-async def path(pc: RTCPeerConnection) -> str:
-    """Say which way the sound goes."""
+async def watch_path(pc: RTCPeerConnection, name: str) -> None:
+    """Print which way the sound goes, again when a better one was found."""
+    last = None
+    while pc.connectionState == "connected":
+        now = await path(pc)
+        if now and now != last:
+            print(f"{name}: sound goes {now}", flush=True)
+            last = now
+        await asyncio.sleep(PATH_CHECK_S)
+
+
+async def path(pc: RTCPeerConnection) -> str | None:
     stats = await pc.getStats()
+    transports = (s for s in stats.values() if s.type == "transport")
+    selected = next((t.selectedCandidatePairId for t in transports), None)
     for pair in stats.values():
-        if pair.type == "candidate-pair" and pair.nominated:
+        if pair.type == "candidate-pair" and pair.id == selected:
             address = stats[pair.remoteCandidateId].address
             way = "in your network" if is_local(address) else "over the internet"
             return f"directly to {address}, {way}"
-    return "path unknown"
+    return None
 
 
 async def answer(request: web.Request, pc: RTCPeerConnection) -> web.Response:
     """Accept the phone's offer, or close the connection."""
+    over_tailscale = is_tailscale(request.remote)  # then the phone has no better way
     try:
         try:
             body = await request.json()
             sdp = body["sdp"]
             if request.app[PUBLIC]:  # the caller is Tailscale, not the phone
-                sdp = without_tailscale(sdp)
+                sdp = with_gateway(sdp)
             else:
                 sdp = reveal_host(sdp, request.remote)
+            if not over_tailscale:
+                sdp = without_tailscale(sdp)
             offer = RTCSessionDescription(sdp=sdp, type=body["type"])
         except (ValueError, KeyError, TypeError):
             raise web.HTTPBadRequest(text="expected JSON with sdp and type")
@@ -222,7 +281,7 @@ async def answer(request: web.Request, pc: RTCPeerConnection) -> web.Response:
         await pc.close()
         raise
     sdp = pc.localDescription.sdp
-    if request.app[PUBLIC]:
+    if not over_tailscale:
         sdp = without_tailscale(sdp)
     return web.json_response({"sdp": sdp, "type": pc.localDescription.type})
 
@@ -330,9 +389,7 @@ class Broadcaster:
         except asyncio.IncompleteReadError:
             raise RuntimeError("parec stopped, no more sound to send") from None
         finally:
-            if recorder.returncode is None:
-                recorder.terminate()
-            await recorder.wait()
+            await end(recorder)
 
     async def offer(self, request: web.Request) -> web.Response:
         public = request.app[PUBLIC]
@@ -348,7 +405,7 @@ class Broadcaster:
             print(f"{caller(request)}: {pc.connectionState}", flush=True)
             if pc.connectionState == "connected":
                 self.phones[pc] = track
-                print(f"{caller(request)}: sound goes {await path(pc)}", flush=True)
+                await watch_path(pc, caller(request))
             elif pc.connectionState in ("failed", "closed"):
                 self.phones.pop(pc, None)
                 self.connections.discard(pc)
@@ -430,9 +487,7 @@ class Microphone:
         except MediaStreamError:
             pass  # the phone hung up
         finally:
-            if player.returncode is None:
-                player.terminate()
-            await player.wait()
+            await end(player)
 
     async def close(self) -> None:
         for pc in list(self.phones):
@@ -497,8 +552,10 @@ async def index(request: web.Request) -> web.StreamResponse:
     return web.FileResponse(BUILD / "index.html")
 
 
-def lan_app(broadcaster: Broadcaster, microphone: Microphone) -> web.Application:
-    app = web.Application()
+def lan_app(
+    broadcaster: Broadcaster, microphone: Microphone, secret: str | None = None
+) -> web.Application:
+    app = web.Application(middlewares=[guard(secret)] if secret else [])
     app[PUBLIC] = False
     app.router.add_post("/offer", broadcaster.offer)
     app.router.add_post("/microphone", microphone.offer)
@@ -545,16 +602,44 @@ def public_app(broadcaster: Broadcaster, secret: str) -> web.Application:
     return app
 
 
-def show(url: str) -> None:
-    segno.make(url).terminal(compact=True)
-    print(f"Open on the phone: {url}\nCtrl+C stops.", flush=True)
+def qr_lines(title: str, url: str) -> list[str]:
+    # No error correction needed on a screen, and a smaller code is easier to scan.
+    out = io.StringIO()
+    segno.make(url, error="l", boost_error=False).terminal(out, border=2, compact=True)
+    lines = out.getvalue().splitlines()
+    width = max(map(len, lines))
+    return [line.ljust(width) for line in (title, *lines)]
+
+
+def show(*codes: tuple[str, str]) -> None:
+    """Print titles and links as QR codes, next to each other if they fit."""
+    blocks = [qr_lines(title, url) for title, url in codes]
+    gap = " " * 4
+    if sum(len(b[0]) for b in blocks) + len(gap) * (len(blocks) - 1) > terminal_width():
+        rows = [line for block in blocks for line in ("", *block)]
+    else:
+        rows = ["", *(gap.join(row) for row in zip_blocks(blocks))]
+    print("\n".join(row.rstrip() for row in rows))
+    for title, url in codes:
+        print(f"{title}: {url}")
+    print("Ctrl+C stops.", flush=True)
+
+
+def zip_blocks(blocks: list[list[str]]):
+    """Rows across all blocks, with blanks below the shorter ones."""
+    for i in range(max(map(len, blocks))):
+        yield [b[i] if i < len(b) else " " * len(b[0]) for b in blocks]
+
+
+def terminal_width() -> int:
+    return shutil.get_terminal_size().columns
 
 
 class FunnelStopped(Exception):
     pass
 
 
-async def funnel(port: int, secret: str) -> None:
+async def funnel(port: int, opened: asyncio.Future[str]) -> None:
     """Put the port on the internet for as long as this runs."""
     process = await asyncio.create_subprocess_exec(
         # In the foreground, Tailscale closes the funnel when the command ends.
@@ -572,8 +657,7 @@ async def funnel(port: int, secret: str) -> None:
             text = line.decode(errors="replace").rstrip()
             url = re.match(r"https://[\w.-]+\.ts\.net", text)
             if public and url:
-                # After the #, so browsers never send it along when they load the page.
-                show(f"{url[0]}/#{secret}")
+                opened.set_result(url[0])
                 public = False
             elif "Available on the internet" in text:
                 public = True
@@ -581,18 +665,28 @@ async def funnel(port: int, secret: str) -> None:
                 print(f"tailscale: {text}", flush=True)
         raise FunnelStopped("Tailscale closed the public link, see its message above.")
     finally:
-        if process.returncode is None:
-            process.terminate()
-        await process.wait()
+        await end(process)
+
+
+async def show_public(wifi: tuple[str, str], opened: asyncio.Future[str], secret: str) -> None:
+    """Show both codes together, but don't let bad internet hold up the WiFi one."""
+    try:
+        address = await asyncio.wait_for(asyncio.shield(opened), FUNNEL_WAIT_S)
+        show(wifi, ("ANYWHERE ELSE", f"{address}/#{secret}"))
+    except TimeoutError:
+        show(wifi)
+        print("Waiting for Tailscale to open the public link...", flush=True)
+        show(("ANYWHERE ELSE", f"{await opened}/#{secret}"))
 
 
 async def serve(port: int, bitrate: int, hum_db: float, source: str, public: bool) -> None:
     broadcaster = Broadcaster(bitrate, hum_db)
     microphone = Microphone()
-    secret = secrets.token_urlsafe(16)
-    app = public_app(broadcaster, secret) if public else lan_app(broadcaster, microphone)
-    runner = web.AppRunner(app)
-    await runner.setup()
+    # Two secrets, so the public link doesn't open the microphone to someone on the LAN.
+    lan_secret = f"wifi-{secrets.token_urlsafe(16)}" if public else None
+    lan = web.AppRunner(lan_app(broadcaster, microphone, lan_secret))
+    await lan.setup()
+    runners = [lan]
 
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -600,27 +694,40 @@ async def serve(port: int, bitrate: int, hum_db: float, source: str, public: boo
 
     audio = asyncio.create_task(broadcaster.run(source))
     tasks = {audio, asyncio.create_task(stop.wait())}
+    codes = None
     try:
+        ip = lan_ip()
+        await web.TCPSite(lan, port=port + 1, ssl_context=https(ip)).start()
+        url = f"https://{ip}:{port + 1}"
         if public:
+            secret = secrets.token_urlsafe(16)
+            internet = web.AppRunner(public_app(broadcaster, secret))
+            await internet.setup()
+            runners.append(internet)
             # Only Tailscale on this PC can reach it, the LAN can't.
-            await web.TCPSite(runner, host="127.0.0.1", port=port).start()
-            tasks.add(asyncio.create_task(funnel(port, secret)))
+            await web.TCPSite(internet, host="127.0.0.1", port=port).start()
+            opened = asyncio.get_running_loop().create_future()
+            tasks.add(asyncio.create_task(funnel(port, opened)))
+            # After the #, so browsers never send it along when they load the page.
+            wifi = ("SAME WIFI", f"{url}/#{lan_secret}")
+            codes = asyncio.create_task(show_public(wifi, opened, secret))
         else:
-            ip = lan_ip()
-            await web.TCPSite(runner, port=port).start()
             # HTTP sends browsers on to HTTPS, one port up.
-            await web.TCPSite(runner, port=port + 1, ssl_context=https(ip)).start()
-            show(f"https://{ip}:{port + 1}")
+            await web.TCPSite(lan, port=port).start()
+            show(("Open on the phone", url))
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()
     finally:
+        if codes:
+            tasks.add(codes)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await broadcaster.close()
         await microphone.close()
-        await runner.cleanup()
+        for runner in runners:
+            await runner.cleanup()
 
 
 def main() -> None:
@@ -646,7 +753,7 @@ def main() -> None:
         "--public",
         action="store_true",
         help="let phones listen from any network, through Tailscale Funnel; "
-        "only the link in the QR code works, and only until the server stops",
+        "only the links in the QR codes work, and only until the server stops",
     )
     args = parser.parse_args()
     if args.hum > 0:
@@ -654,10 +761,9 @@ def main() -> None:
     if not (BUILD / "index.html").exists():
         parser.error("web page not built, run: pnpm -C web install && pnpm -C web build")
 
-    microphone = nullcontext() if args.public else virtual_microphone()
     sink = nullcontext(args.source) if args.source else virtual_sink()
     try:
-        with microphone, sink as source:
+        with virtual_microphone(), sink as source:
             asyncio.run(serve(args.port, args.bitrate * 1000, args.hum, source, args.public))
     except FunnelStopped as e:
         sys.exit(str(e))

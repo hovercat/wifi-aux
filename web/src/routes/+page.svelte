@@ -64,8 +64,8 @@
 	}
 </script>
 
-<!-- Scanning a new QR code only changes the part after the #, which doesn't reload the page. -->
-<svelte:window onhashchange={() => receiver?.start()} />
+<!-- Scanning a new QR code only changes the part after the #, which doesn't reload the page by itself. -->
+<svelte:window onhashchange={() => location.reload()} />
 
 <svelte:head><title>wifi-aux</title></svelte:head>
 

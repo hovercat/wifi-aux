@@ -44,11 +44,16 @@ Your PC's speakers are silent while it runs. Ctrl+C stops it and turns them back
 ./server.py --public
 ```
 
-Now the QR code works on any network, even on mobile data. Only your PC needs [Tailscale](https://tailscale.com), a program that gives the page a public address. The first time, it prints a link where you allow that.
+You get two QR codes:
 
-- **Only people with the QR code or its link can listen.** The link changes on every start and stops working when you press Ctrl+C.
-- **They can only listen.** The microphone is off here.
-- **They can find out your IP address,** because the encrypted sound goes directly from your PC to their phone. On the same WiFi, it normally stays there.
+- **Same WiFi** opens the PC directly. Nothing goes over the internet, so a bad connection doesn't matter. Also use it when the phone is the PC's hotspot.
+- **Anywhere else** works on any network, even on mobile data.
+
+For the second one, your PC needs [Tailscale](https://tailscale.com), a program that gives the page a public address. The first time, it prints a link where you allow that.
+
+- **Only people with a QR code or its link can listen.** The links change on every start and stop working when you press Ctrl+C.
+- **"Anywhere else" can only listen.** The microphone needs the other code.
+- **Listeners can find out your IP address,** because the encrypted sound goes directly from your PC to their phone.
 
 **The sound stutters?** Raise "Buffer" on the page, or start with `--bitrate 96` to send less data.
 
@@ -73,4 +78,4 @@ The tests need a running `server.py`, Chromium (`CHROMIUM=/usr/bin/chromium`) an
 
 - `node web/tests/e2e.mjs http://<PC address>:8765` checks the sound.
 - `node web/tests/microphone.mjs http://<PC address>:8765` checks the microphone.
-- `node web/tests/public.mjs '<link>'` checks that `--public` keeps others out.
+- `node web/tests/public.mjs '<"anywhere else" link>'` checks that `--public` keeps others out.

@@ -5,13 +5,14 @@ const GATHER_MS = 3000;
 /** WebRTC often recovers from a gap by itself, much faster than a new connection. */
 export const RECOVER_MS = 15000;
 
-/** `server.py --public` puts a secret into its link. On the LAN there is none. */
+/** `server.py --public` puts secrets into its links. Without it there is none. */
 function secret(): string {
 	return location.hash.slice(1);
 }
 
+/** Did the page come over the internet? */
 export function isPublic(): boolean {
-	return secret() !== '';
+	return secret() !== '' && !secret().startsWith('wifi-');
 }
 
 export class WrongSecret extends Error {
@@ -26,7 +27,7 @@ export function connection(): RTCPeerConnection {
 
 export async function post(path: string, body: unknown): Promise<Response> {
 	const headers: Record<string, string> = { 'content-type': 'application/json' };
-	if (isPublic()) headers.authorization = `Bearer ${secret()}`;
+	if (secret()) headers.authorization = `Bearer ${secret()}`;
 	const response = await fetch(path, { method: 'POST', headers, body: JSON.stringify(body) });
 	if (response.status === 401) throw new WrongSecret();
 	if (!response.ok) throw new Error(`PC answered ${response.status}`);
@@ -56,5 +57,5 @@ export async function exchange(
 
 /** Shows a problem in the PC's terminal, since phones hide their console. */
 export function report(problem: string) {
-	fetch('/problem', { method: 'POST', body: `${problem} (${navigator.userAgent})` }).catch(() => {});
+	post('/problem', `${problem} (${navigator.userAgent})`).catch(() => {});
 }

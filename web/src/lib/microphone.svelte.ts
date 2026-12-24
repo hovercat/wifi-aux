@@ -1,4 +1,4 @@
-import { connection, exchange, RECOVER_MS, report } from '#lib/webrtc.ts';
+import { connection, exchange, RECOVER_MS, report, WrongSecret } from '#lib/webrtc.ts';
 
 const RETRY_MS = 2000;
 
@@ -68,7 +68,10 @@ export class Microphone {
 			const answer = await exchange(pc, '/microphone');
 			if (isCurrent()) await pc.setRemoteDescription(answer);
 		} catch (e) {
-			lost(e instanceof Error ? e.message : String(e));
+			if (e instanceof WrongSecret && isCurrent()) {
+				this.stop(); // trying again can't help
+				this.error = e.message;
+			} else lost(e instanceof Error ? e.message : String(e));
 		}
 	}
 
