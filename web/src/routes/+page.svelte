@@ -2,7 +2,7 @@
 	import { onMount } from 'svelte';
 	import { Microphone } from '#lib/microphone.svelte.ts';
 	import { Receiver, type Status } from '#lib/receiver.svelte.ts';
-	import { isPublic } from '#lib/webrtc.ts';
+	import { isPublic, report } from '#lib/webrtc.ts';
 
 	const labels: Record<Status, string> = {
 		off: 'Off',
@@ -28,7 +28,10 @@
 		if ('mediaSession' in navigator) {
 			navigator.mediaSession.metadata = new MediaMetadata({ title: 'PC sound', artist: 'wifi-aux' });
 			navigator.mediaSession.setActionHandler('play', () => r.start());
-			navigator.mediaSession.setActionHandler('pause', () => r.stop());
+			navigator.mediaSession.setActionHandler('pause', () => {
+				report('paused by the phone or its media buttons');
+				r.stop();
+			});
 		}
 		if (mayAutoplay()) r.start();
 		return () => {
@@ -66,6 +69,7 @@
 
 <!-- Scanning a new QR code only changes the part after the #, which doesn't reload the page by itself. -->
 <svelte:window onhashchange={() => location.reload()} />
+<svelte:document onvisibilitychange={() => document.hidden || receiver?.wake()} />
 
 <svelte:head><title>wifi-aux</title></svelte:head>
 

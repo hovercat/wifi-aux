@@ -1,4 +1,5 @@
-import { connection, exchange, isPublic, post, RECOVER_MS, WrongSecret } from '#lib/webrtc.ts';
+import { KeepAlive } from '#lib/keep-alive.ts';
+import { connection, exchange, isPublic, post, RECOVER_MS, report, WrongSecret } from '#lib/webrtc.ts';
 
 export type Status = 'off' | 'connecting' | 'playing' | 'lost';
 
@@ -22,6 +23,7 @@ export class Receiver {
 	delay = $state<number | null>(null);
 
 	#audio: HTMLAudioElement;
+	#keepAlive = new KeepAlive();
 	#bufferMs: number;
 	#headphoneMs: number;
 	#announced: number | null = null;
@@ -50,11 +52,18 @@ export class Receiver {
 	start() {
 		this.stop();
 		this.error = '';
+		this.#keepAlive.start();
 		this.#connect();
+	}
+
+	/** Timers may sleep while the screen is off, so don't wait for them once it's on again. */
+	wake() {
+		if (this.status === 'lost') this.#connect();
 	}
 
 	stop() {
 		this.#disconnect();
+		this.#keepAlive.stop();
 		this.status = 'off';
 	}
 
@@ -109,6 +118,7 @@ export class Receiver {
 	}
 
 	#lost(reason: string) {
+		if (this.status === 'playing') report(reason);
 		this.#disconnect();
 		this.status = 'lost';
 		this.error = reason;

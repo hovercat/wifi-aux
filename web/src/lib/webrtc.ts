@@ -25,10 +25,10 @@ export function connection(): RTCPeerConnection {
 	return new RTCPeerConnection({ iceServers: isPublic() ? [{ urls: STUN }] : [] });
 }
 
-export async function post(path: string, body: unknown): Promise<Response> {
+export async function post(path: string, body: unknown, keepalive = false): Promise<Response> {
 	const headers: Record<string, string> = { 'content-type': 'application/json' };
 	if (secret()) headers.authorization = `Bearer ${secret()}`;
-	const response = await fetch(path, { method: 'POST', headers, body: JSON.stringify(body) });
+	const response = await fetch(path, { method: 'POST', headers, body: JSON.stringify(body), keepalive });
 	if (response.status === 401) throw new WrongSecret();
 	if (!response.ok) throw new Error(`PC answered ${response.status}`);
 	return response;
@@ -57,5 +57,6 @@ export async function exchange(
 
 /** Shows a problem in the PC's terminal, since phones hide their console. */
 export function report(problem: string) {
-	post('/problem', `${problem} (${navigator.userAgent})`).catch(() => {});
+	const screen = document.hidden ? 'in the background' : 'on screen';
+	post('/problem', `${problem}, page ${screen} (${navigator.userAgent})`, true).catch(() => {});
 }
