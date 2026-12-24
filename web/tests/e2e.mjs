@@ -43,7 +43,7 @@ try {
 			})
 		};
 	});
-	console.log(heard, await page.getByText('Measured').innerText());
+	console.log(heard, await page.getByText('From PC to ear').innerText());
 	if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT });
 	const [left, right] = heard.peaks;
 	if (Math.abs(left - 440) > 10 || Math.abs(right - 880) > 10) throw new Error('wrong sound');

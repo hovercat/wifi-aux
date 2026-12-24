@@ -16,14 +16,13 @@
 	const microphone = new Microphone();
 	let mayLendMicrophone = $state(true);
 	let buffer = $state(60);
-	let headphones = $state(200);
 	let status = $derived(receiver?.status ?? 'off');
 
 	onMount(() => {
 		mayLendMicrophone = !isPublic();
 		buffer = Number(localStorage.getItem('buffer') ?? buffer);
-		headphones = Number(localStorage.getItem('headphones') ?? headphones);
-		const r = new Receiver(audio, buffer, headphones);
+		const manual = localStorage.getItem('manual-delay');
+		const r = new Receiver(audio, buffer, manual === null ? null : Number(manual));
 		receiver = r;
 		if ('mediaSession' in navigator) {
 			navigator.mediaSession.metadata = new MediaMetadata({ title: 'PC sound', artist: 'wifi-aux' });
@@ -61,9 +60,10 @@
 		if (receiver) receiver.bufferMs = buffer;
 	}
 
-	function saveHeadphones() {
-		localStorage.setItem('headphones', String(headphones));
-		if (receiver) receiver.headphoneMs = headphones;
+	function setDelay(ms: number | null) {
+		if (ms === null) localStorage.removeItem('manual-delay');
+		else localStorage.setItem('manual-delay', String(ms));
+		receiver?.setOutput(ms);
 	}
 </script>
 
@@ -132,12 +132,39 @@
 		</span>
 	</label>
 
-	<label class="flex w-full max-w-sm flex-col gap-3">
-		<span class="flex justify-between">
-			<span>Headphone delay</span>
-			<span class="tabular-nums">{headphones} ms</span>
+	<div class="flex w-full max-w-sm flex-col gap-3">
+		<label class="flex flex-col gap-3">
+			<span class="flex justify-between">
+				<span>Headphone delay</span>
+				<span class="tabular-nums">
+					{receiver?.usedOutput ?? 0} ms, {receiver?.manualOutput == null ? 'automatic' : 'set by you'}
+				</span>
+			</span>
+			<input
+				type="range"
+				min="0"
+				max="800"
+				step="5"
+				value={receiver?.usedOutput ?? 0}
+				oninput={(e) => setDelay(e.currentTarget.valueAsNumber)}
+				class="h-8 accent-pink-500"
+			/>
+		</label>
+		<span class="text-sm text-neutral-400 tabular-nums">
+			{#if receiver?.total != null}
+				Measured: {receiver.measuredOutput === null ? 'not possible here' : `${receiver.measuredOutput} ms`}.
+				From PC to ear: {receiver.total} ms (network {receiver.network ?? '?'}, buffer {receiver.delay}, headphones
+				{receiver.usedOutput}).
+			{/if}
+			Raise it if the sound comes after the picture, lower it if before.
 		</span>
-		<input type="range" min="0" max="800" step="10" bind:value={headphones} onchange={saveHeadphones} class="h-8 accent-pink-500" />
-		<span class="text-sm text-neutral-400">Raise it if the sound comes after the picture, lower it if before.</span>
-	</label>
+		{#if receiver?.manualOutput != null}
+			<button
+				onclick={() => setDelay(null)}
+				class="self-start rounded-full bg-neutral-800 px-4 py-2 focus-visible:outline-4 focus-visible:outline-white"
+			>
+				Back to automatic
+			</button>
+		{/if}
+	</div>
 </main>

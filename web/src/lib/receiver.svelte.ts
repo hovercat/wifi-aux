@@ -9,6 +9,10 @@ const TIMEOUT_MS = 8000;
 const PUBLIC_TIMEOUT_MS = 20000;
 /** Smaller changes are not worth making the video jump. */
 const DELAY_STEP_MS = 25;
+/** Typical for Bluetooth, for browsers that can't tell. */
+const GUESSED_OUTPUT_MS = 200;
+/** Single measurements jump, the middle one of the last few doesn't. */
+const MEASUREMENTS = 7;
 
 /** Browsers decode Opus as mono unless the receiver asks for stereo. */
 function askForStereo(sdp: string): string {
@@ -16,26 +20,45 @@ function askForStereo(sdp: string): string {
 	return payload ? sdp.replace(`a=fmtp:${payload} `, `a=fmtp:${payload} stereo=1;`) : sdp;
 }
 
+class Median {
+	#values: number[] = [];
+
+	add(value: number): number {
+		this.#values = [...this.#values, value].slice(-MEASUREMENTS);
+		return this.#values.toSorted((a, b) => a - b)[this.#values.length >> 1];
+	}
+}
+
 export class Receiver {
 	status = $state<Status>('off');
 	error = $state('');
 	/** Time the sound waits in the phone's buffer, in ms. */
 	delay = $state<number | null>(null);
+	/** Time from the PC to the phone, in ms. */
+	network = $state<number | null>(null);
+	/** Time from the phone's browser to the ear, as far as the phone knows it, in ms. */
+	measuredOutput = $state<number | null>(null);
+	/** Set by hand, instead of the measured one. */
+	manualOutput = $state<number | null>(null);
+	usedOutput = $derived(this.manualOutput ?? this.measuredOutput ?? GUESSED_OUTPUT_MS);
+	/** From the PC to the ear, in ms. */
+	total = $derived(this.delay === null ? null : (this.network ?? 0) + this.delay + this.usedOutput);
 
 	#audio: HTMLAudioElement;
 	#keepAlive = new KeepAlive();
 	#bufferMs: number;
-	#headphoneMs: number;
+	/** Plays nothing, but knows how late the phone's sound output is. */
+	#output: AudioContext | null = null;
 	#announced: number | null = null;
 	#pc: RTCPeerConnection | null = null;
 	#retry: ReturnType<typeof setTimeout> | undefined;
 	#timeout: ReturnType<typeof setTimeout> | undefined;
 	#stats: ReturnType<typeof setInterval> | undefined;
 
-	constructor(audio: HTMLAudioElement, bufferMs: number, headphoneMs: number) {
+	constructor(audio: HTMLAudioElement, bufferMs: number, manualOutputMs: number | null) {
 		this.#audio = audio;
 		this.#bufferMs = bufferMs;
-		this.#headphoneMs = headphoneMs;
+		this.manualOutput = manualOutputMs;
 	}
 
 	set bufferMs(ms: number) {
@@ -43,14 +66,16 @@ export class Receiver {
 		this.#applyBuffer();
 	}
 
-	set headphoneMs(ms: number) {
-		this.#headphoneMs = ms;
+	/** null goes back to the measured delay. */
+	setOutput(ms: number | null) {
+		this.manualOutput = ms;
 		this.#announced = null;
 		this.#announceDelay();
 	}
 
 	start() {
 		this.stop();
+		this.#output = new AudioContext(); // its default adds the least delay of its own
 		this.error = '';
 		this.#keepAlive.start();
 		this.#connect();
@@ -64,6 +89,9 @@ export class Receiver {
 	stop() {
 		this.#disconnect();
 		this.#keepAlive.stop();
+		this.#output?.close();
+		this.#output = null;
+		this.measuredOutput = null;
 		this.status = 'off';
 	}
 
@@ -130,6 +158,7 @@ export class Receiver {
 		clearTimeout(this.#timeout);
 		clearInterval(this.#stats);
 		this.delay = null;
+		this.network = null;
 		this.#announced = null;
 		const pc = this.#pc;
 		this.#pc = null;
@@ -145,8 +174,8 @@ export class Receiver {
 
 	/** Lets the PC hold back the video until the sound is heard here. */
 	#announceDelay() {
-		if (this.delay === null) return;
-		const ms = this.delay + this.#headphoneMs;
+		const ms = this.total;
+		if (ms === null) return;
 		if (this.#announced !== null && Math.abs(ms - this.#announced) < DELAY_STEP_MS) return;
 		this.#announced = ms;
 		post('/delay', { ms }).catch(() => (this.#announced = null));
@@ -156,19 +185,27 @@ export class Receiver {
 		clearInterval(this.#stats);
 		let lastDelay = 0;
 		let lastCount = 0;
+		const network = new Median();
+		const output = new Median();
 		this.#stats = setInterval(async () => {
 			const report = await pc.getStats();
 			if (this.#pc !== pc) return;
+			if (this.#output?.state === 'suspended') this.#output.resume().catch(() => {}); // works after a tap
+			const seconds = this.#output?.state === 'running' ? this.#output.outputLatency : 0;
+			if (seconds > 0) this.measuredOutput = Math.round(output.add(seconds * 1000));
 			for (const s of report.values()) {
+				// There and back, so half of it is one way.
+				if (s.type === 'candidate-pair' && s.nominated && s.currentRoundTripTime !== undefined)
+					this.network = Math.round(network.add((s.currentRoundTripTime * 1000) / 2));
 				if (s.type !== 'inbound-rtp') continue;
 				const count = s.jitterBufferEmittedCount - lastCount;
 				if (count > 0) {
 					this.delay = Math.round(((s.jitterBufferDelay - lastDelay) / count) * 1000);
-					this.#announceDelay();
 				}
 				lastDelay = s.jitterBufferDelay;
 				lastCount = s.jitterBufferEmittedCount;
 			}
+			this.#announceDelay();
 		}, 1000);
 	}
 }

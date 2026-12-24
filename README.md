@@ -50,7 +50,7 @@ Then start it:
 
 Your PC's speakers are silent while it runs. Ctrl+C stops it and turns them back on.
 
-**Is the sound later than the picture?** Move "Headphone delay" on the page until they match.
+**Picture and sound don't match?** The page measures the delay by itself, but not every phone knows how slow its Bluetooth is. Then move "Headphone delay" until they match.
 
 **Who can listen?** Everyone on your WiFi who opens the page. They can also be your microphone, so don't use it like this in a café.
 
