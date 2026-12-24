@@ -1,37 +1,76 @@
-# wifi-aux
+# Hear your PC on Bluetooth headphones, through your phone
 
-An aux cable over WiFi. Turns a phone into a Bluetooth dongle for the PC: PC sound → WLAN → phone → Bluetooth headphones. The phone can be the PC's microphone too.
+Your PC has no Bluetooth, but your phone does? **wifi-aux** is an aux cable over WiFi:
 
-## Use
+```
+PC  ── WiFi ──>  phone  ── Bluetooth ──>  headphones
+```
+
+Start it on the PC, scan the QR code with the phone, and you hear the PC. There is no app to install: the phone only opens a web page.
+
+- **Videos stay in sync.** The picture waits for the sound, in players that support it.
+- **Your phone can be the PC's microphone.** It's off until you tap the button.
+- **Bluetooth speakers stay awake.** Many turn off when it's quiet. A very low, quiet hum once a minute prevents that.
+- **Friends can listen too,** even when they are [not on your WiFi](#listen-from-anywhere).
+
+## Start
+
+You need Linux with PipeWire, [uv](https://docs.astral.sh/uv/) and [pnpm](https://pnpm.io). In this folder, build the web page once:
 
 ```sh
-pnpm -C web install && pnpm -C web build   # once, and after changes in web/
+pnpm -C web install
+pnpm -C web build
+```
+
+Then start it:
+
+```sh
 ./server.py
 ```
 
-Scan the QR code and accept the browser's warning: the certificate comes from `server.py`, which keeps it in `.cert/`, so the phone asks only once. The sound starts by itself, or tap Start. While it runs, the PC has an output device called "wifi-aux" which is the default; the PC speakers stay silent. Ctrl+C restores the old default.
+1. Scan the QR code. Phone and PC must be on the same WiFi or network.
+2. Your browser warns you about the certificate, because your PC made it itself. Accept it. It asks only once.
+3. If you hear nothing, tap **Start**.
 
-**Video sync:** the phone reports how late its sound is, and players that honour the output's latency hold back the picture. The phone can't measure Bluetooth, so set "Headphone delay" on the page once by eye.
+Your PC's speakers are silent while it runs. Ctrl+C stops it and turns them back on.
 
-**Microphone:** off until you tap "Use phone as microphone". While the microphone is on, "wifi-aux-microphone" is the default input on the PC.
+**Is the sound later than the picture?** Move "Headphone delay" on the page until they match.
 
-**Speaker stays awake:** many Bluetooth speakers turn off when it's quiet for long. After every minute of silence, the server plays a one-second hum, so deep and quiet that you shouldn't hear it.
+**Who can listen?** Everyone on your WiFi who opens the page. They can also be your microphone, so don't use it like this in a café.
 
-- `--source @DEFAULT_MONITOR@`: no virtual device, PC speakers keep playing too, no video sync
-- `--bitrate 256`: Opus bitrate in kbit/s
-- `--port 8765`: HTTP port, only leads to HTTPS on the next one, 8766
-- `--hum -40`: level of the hum in dB. If your speaker still turns off, try `--hum -30`.
+## Listen from anywhere
 
-Needs `uv`, `pnpm`, and PipeWire with `pactl`, `parec`, `pacat` and `pw-cli`.
+```sh
+./server.py --public
+```
 
-There is no password: anyone on the LAN who opens the page hears the PC and can be its microphone.
+Now the QR code works on any network, even on mobile data. Only your PC needs [Tailscale](https://tailscale.com), a program that gives the page a public address. The first time, it prints a link where you allow that.
 
-## How
+- **Only people with the QR code or its link can listen.** The link changes on every start and stops working when you press Ctrl+C.
+- **They can only listen.** The microphone is off here.
+- **They can find out your IP address,** because the encrypted sound goes directly from your PC to their phone. On the same WiFi, it normally stays there.
 
-`server.py` records the device with `parec`, encodes Opus once, and sends it over WebRTC (aiortc) to every connected phone. It also serves the built SvelteKit page. HTTPS because browsers only give the microphone to secure pages.
+**The sound stutters?** Raise "Buffer" on the page, or start with `--bitrate 96` to send less data.
 
-## Develop
+**It never connects?** Some mobile and company networks block direct connections. Try another network.
 
-- `pnpm -C web dev --host` proxies `/offer`, `/microphone`, `/problem` and `/delay` to a running `server.py`.
-- `node web/tests/e2e.mjs http://<lan-ip>:8765` plays test tones and checks what a browser receives. Needs `ffmpeg`, `paplay` and Chromium (`CHROMIUM=/usr/bin/chromium`).
-- `node web/tests/microphone.mjs http://<lan-ip>:8765` lends a fake phone microphone to the PC and records it there.
+**Tailscale says "Access denied"?** Allow your user to control it, once: `sudo tailscale set --operator=$USER`
+
+## Options
+
+- `--source @DEFAULT_MONITOR@` keeps the PC's speakers on too, but videos are no longer in sync.
+- `--hum -30` makes the hum louder, if your speaker still turns off. Normal is `-40`.
+- `--bitrate 96` sends less data. Normal is `256` kbit/s.
+- `--port 9000` uses ports 9000 and 9001. Normal is 8765 and 8766.
+
+## For developers
+
+`server.py` records the sound with `parec`, encodes it once as Opus and sends it to every phone over WebRTC. With `--public`, phone and PC find each other with Cloudflare's STUN server, which sees their addresses but no sound. The page in `web/` is made with SvelteKit.
+
+`pnpm -C web dev --host` runs the page with live reload, next to a running `server.py`.
+
+The tests need a running `server.py`, Chromium (`CHROMIUM=/usr/bin/chromium`) and `ffmpeg`:
+
+- `node web/tests/e2e.mjs http://<PC address>:8765` checks the sound.
+- `node web/tests/microphone.mjs http://<PC address>:8765` checks the microphone.
+- `node web/tests/public.mjs '<link>'` checks that `--public` keeps others out.
