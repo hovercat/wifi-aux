@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["aiohttp>=3.11", "aiortc>=1.18,<2", "av>=14", "cryptography>=44", "segno>=1.6"]
+# dependencies = ["aiohttp>=3.11", "aiortc>=1.18,<2", "av>=14", "cryptography>=44", "ifaddr>=0.2", "segno>=1.6"]
 # ///
 """Send PC sound to phones on the LAN over WebRTC, and their microphone back."""
 
@@ -25,6 +25,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import av
+import ifaddr
 import segno
 from aiohttp import web
 from aiortc import (
@@ -58,6 +59,7 @@ HUM_HZ = 30
 STUN = "stun:stun.cloudflare.com:3478"  # same in web/src/lib/webrtc.ts
 MAX_PUBLIC_PHONES = 10
 MAX_PUBLIC_BODY = 64 * 1024
+TAILSCALE = [ipaddress.ip_network(n) for n in ("100.64.0.0/10", "fd7a:115c:a1e0::/48")]
 PUBLIC = web.AppKey("public", bool)
 MAX_QUEUED = 5  # packets; a slow phone loses audio instead of gaining delay
 
@@ -164,13 +166,52 @@ def reveal_host(sdp: str, ip: str) -> str:
     return re.sub(r"\S+\.local(?= \d+ typ host)", ip, sdp)
 
 
+def without_tailscale(sdp: str) -> str:
+    """Leave out Tailscale's addresses, so the sound takes the WiFi or the internet directly."""
+
+    def keep(line: str) -> bool:
+        if not line.startswith("a=candidate:"):
+            return True
+        try:
+            ip = ipaddress.ip_address(line.split()[4])
+        except (ValueError, IndexError):
+            return True  # a hidden .local name
+        return not any(ip in network for network in TAILSCALE)
+
+    return "".join(line for line in sdp.splitlines(keepends=True) if keep(line))
+
+
+def is_local(address: str) -> bool:
+    """Is it in one of the networks this PC is in?"""
+    ip = ipaddress.ip_address(address)
+    for adapter in ifaddr.get_adapters():
+        for own in adapter.ips:
+            host = own.ip if own.is_IPv4 else own.ip[0]
+            if ip in ipaddress.ip_network(f"{host}/{own.network_prefix}", strict=False):
+                return True
+    return False
+
+
+async def path(pc: RTCPeerConnection) -> str:
+    """Say which way the sound goes."""
+    stats = await pc.getStats()
+    for pair in stats.values():
+        if pair.type == "candidate-pair" and pair.nominated:
+            address = stats[pair.remoteCandidateId].address
+            way = "in your network" if is_local(address) else "over the internet"
+            return f"directly to {address}, {way}"
+    return "path unknown"
+
+
 async def answer(request: web.Request, pc: RTCPeerConnection) -> web.Response:
     """Accept the phone's offer, or close the connection."""
     try:
         try:
             body = await request.json()
             sdp = body["sdp"]
-            if not request.app[PUBLIC]:  # there the caller is Tailscale, not the phone
+            if request.app[PUBLIC]:  # the caller is Tailscale, not the phone
+                sdp = without_tailscale(sdp)
+            else:
                 sdp = reveal_host(sdp, request.remote)
             offer = RTCSessionDescription(sdp=sdp, type=body["type"])
         except (ValueError, KeyError, TypeError):
@@ -180,9 +221,10 @@ async def answer(request: web.Request, pc: RTCPeerConnection) -> web.Response:
     except Exception:
         await pc.close()
         raise
-    return web.json_response(
-        {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type}
-    )
+    sdp = pc.localDescription.sdp
+    if request.app[PUBLIC]:
+        sdp = without_tailscale(sdp)
+    return web.json_response({"sdp": sdp, "type": pc.localDescription.type})
 
 
 def connection(public: bool) -> RTCPeerConnection:
@@ -306,6 +348,7 @@ class Broadcaster:
             print(f"{caller(request)}: {pc.connectionState}", flush=True)
             if pc.connectionState == "connected":
                 self.phones[pc] = track
+                print(f"{caller(request)}: sound goes {await path(pc)}", flush=True)
             elif pc.connectionState in ("failed", "closed"):
                 self.phones.pop(pc, None)
                 self.connections.discard(pc)
