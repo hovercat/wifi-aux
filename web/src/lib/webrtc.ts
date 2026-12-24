@@ -23,3 +23,8 @@ export async function exchange(
 	if (!response.ok) throw new Error(`PC answered ${response.status}`);
 	return response.json();
 }
+
+/** Shows a problem in the PC's terminal, since phones hide their console. */
+export function report(problem: string) {
+	fetch('/problem', { method: 'POST', body: `${problem} (${navigator.userAgent})` }).catch(() => {});
+}

@@ -18,15 +18,6 @@
 	let status = $derived(receiver?.status ?? 'off');
 
 	onMount(() => {
-		// The HTTP page sends the phone here when it wants the microphone, with its settings:
-		// browsers store those per address.
-		const { microphone: wantsMicrophone, ...settings } = Object.fromEntries(new URLSearchParams(location.search));
-		if (wantsMicrophone) {
-			for (const key of ['buffer', 'headphones']) {
-				if (settings[key]) localStorage.setItem(key, settings[key]);
-			}
-			history.replaceState(null, '', '/');
-		}
 		buffer = Number(localStorage.getItem('buffer') ?? buffer);
 		headphones = Number(localStorage.getItem('headphones') ?? headphones);
 		const r = new Receiver(audio, buffer, headphones);
@@ -36,15 +27,18 @@
 			navigator.mediaSession.setActionHandler('play', () => r.start());
 			navigator.mediaSession.setActionHandler('pause', () => r.stop());
 		}
-		// Sound second: browsers let it start without a tap once the microphone is on.
-		(wantsMicrophone && !Microphone.securePage ? microphone.start() : Promise.resolve()).then(() => {
-			if (r.status === 'off') r.start();
-		});
+		if (mayAutoplay()) r.start();
 		return () => {
 			r.stop();
 			microphone.stop();
 		};
 	});
+
+	/** Firefox can tell in advance. Elsewhere trying is the only way to find out. */
+	function mayAutoplay(): boolean {
+		const { getAutoplayPolicy } = navigator as Navigator & { getAutoplayPolicy?: (type: string) => string };
+		return !getAutoplayPolicy || getAutoplayPolicy.call(navigator, 'mediaelement') === 'allowed';
+	}
 
 	function toggle() {
 		if (status === 'off') receiver?.start();
@@ -53,7 +47,6 @@
 
 	function toggleMicrophone() {
 		if (microphone.status !== 'off') microphone.stop();
-		else if (Microphone.securePage) location.href = `${Microphone.securePage}?microphone=1&buffer=${buffer}&headphones=${headphones}`;
 		else microphone.start();
 	}
 
@@ -108,9 +101,9 @@
 			{:else if microphone.status === 'on'}
 				The PC hears you.
 			{:else if microphone.status === 'connecting'}
-				Connecting…
+				Waiting for your permission or the PC…
 			{:else}
-				Off. The first time, your browser warns about the certificate: accept it, it comes from your PC.
+				Microphone is off.
 			{/if}
 		</span>
 	</div>

@@ -143,6 +143,11 @@ async def delay(request: web.Request) -> web.Response:
     return web.Response(status=204)
 
 
+async def problem(request: web.Request) -> web.Response:
+    print(f"{request.remote} says: {(await request.text())[:300]!r}", flush=True)
+    return web.Response(status=204)
+
+
 def reveal_host(sdp: str, ip: str) -> str:
     """Put the phone's IP in place of the random .local name browsers hide it behind.
 
@@ -416,7 +421,9 @@ def https(ip: str) -> ssl.SSLContext:
     return context
 
 
-async def index(_: web.Request) -> web.FileResponse:
+async def index(request: web.Request) -> web.StreamResponse:
+    if not request.secure:
+        raise web.HTTPFound(request.url.with_scheme("https").with_port(request.url.port + 1))
     return web.FileResponse(BUILD / "index.html")
 
 
@@ -427,6 +434,7 @@ async def serve(port: int, bitrate: int, hum_db: float, source: str) -> None:
     app.router.add_post("/offer", broadcaster.offer)
     app.router.add_post("/microphone", microphone.offer)
     app.router.add_post("/delay", delay)
+    app.router.add_post("/problem", problem)
     app.router.add_get("/", index)
     app.router.add_static("/", BUILD)
     runner = web.AppRunner(app)
@@ -441,9 +449,9 @@ async def serve(port: int, bitrate: int, hum_db: float, source: str) -> None:
     try:
         ip = lan_ip()
         await web.TCPSite(runner, port=port).start()
-        # The page expects HTTPS one port up.
+        # HTTP sends browsers on to HTTPS, one port up.
         await web.TCPSite(runner, port=port + 1, ssl_context=https(ip)).start()
-        url = f"http://{ip}:{port}"
+        url = f"https://{ip}:{port + 1}"
         segno.make(url).terminal(compact=True)
         print(f"Open on the phone: {url}\nCtrl+C stops.", flush=True)
         await asyncio.wait({audio, stopped}, return_when=asyncio.FIRST_COMPLETED)
@@ -461,7 +469,7 @@ async def serve(port: int, bitrate: int, hum_db: float, source: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--port", type=int, default=8765, help="the microphone page uses the next one too"
+        "--port", type=int, default=8765, help="for HTTP, which only leads to HTTPS on the next port"
     )
     parser.add_argument("--bitrate", type=int, default=256, help="kbit/s")
     parser.add_argument(

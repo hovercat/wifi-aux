@@ -1,4 +1,4 @@
-import { exchange } from '#lib/webrtc.ts';
+import { exchange, report } from '#lib/webrtc.ts';
 
 const RETRY_MS = 2000;
 
@@ -10,12 +10,6 @@ export class Microphone {
 	#stream: MediaStream | null = null;
 	#pc: RTCPeerConnection | null = null;
 	#retry: ReturnType<typeof setTimeout> | undefined;
-
-	/** Browsers only hand out the microphone on HTTPS, which the PC serves one port up. */
-	static get securePage(): string | null {
-		if (isSecureContext) return null;
-		return `https://${location.hostname}:${Number(location.port) + 1}/`;
-	}
 
 	/** Makes the browser ask for permission. */
 	async start() {
@@ -29,7 +23,8 @@ export class Microphone {
 		} catch (e) {
 			this.status = 'off';
 			const denied = e instanceof Error && e.name === 'NotAllowedError';
-			this.error = denied ? 'The browser may not use the microphone. Allow it in the site settings.' : String(e);
+			this.error = denied ? 'The microphone is blocked. Allow it for this page and for the browser app.' : String(e);
+			report(`microphone: ${e}, secure page: ${isSecureContext}`);
 			return;
 		}
 		this.#connect(this.#stream);

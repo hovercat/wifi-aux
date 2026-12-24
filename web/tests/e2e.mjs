@@ -13,7 +13,7 @@ const browser = await chromium.launch({
 	args: ['--no-sandbox']
 });
 try {
-	const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+	const page = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 } });
 	page.on('pageerror', (e) => console.log('page error:', e.message));
 	await page.goto(url);
 	// Sound starts by itself where the browser allows it.

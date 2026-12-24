@@ -47,21 +47,17 @@ try {
 		const ask = devices.getUserMedia.bind(devices);
 		devices.getUserMedia = (c) => (window.countAsk(), ask(c));
 	});
-	await page.goto(url.replace('http:', 'https:').replace(/:(\d+)/, (_, p) => `:${Number(p) + 1}`));
+	await page.goto(url);
+	await page.waitForURL(/^https:/);
 	await page.waitForTimeout(1500);
 	if (asked) throw new Error('asked for the microphone without being told to');
 
-	await page.goto(url);
-	await page.evaluate(() => localStorage.setItem('buffer', '120'));
-	await page.reload();
 	await page.getByRole('button', { name: 'Use phone as microphone' }).click();
-	await page.waitForURL(/^https:/);
 	await page.getByText('The PC hears you').waitFor({ timeout: 15000 });
 	await page.waitForTimeout(1500);
 	const on = recorded();
 	console.log('microphone on:', on, 'sound:', await page.locator('p.text-xl').innerText(), 'asked:', asked);
 	if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT, fullPage: true });
-	await page.getByText('120 ms').waitFor({ timeout: 1000 }); // settings came along
 	if (on.peak < 1000) throw new Error('the PC hears nothing');
 
 	await page.getByRole('button', { name: 'Turn microphone off' }).click();
