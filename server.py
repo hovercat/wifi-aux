@@ -7,10 +7,12 @@
 
 import argparse
 import asyncio
+import math
 import re
 import signal
 import socket
 import subprocess
+from array import array
 from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
@@ -33,6 +35,10 @@ FRAME = 960  # samples, 20 ms
 FRAME_BYTES = FRAME * 2 * 2  # stereo s16
 CAPTURE_MS = 40  # recorder latency plus one frame
 MAX_DELAY_MS = 2000
+SILENT = 33  # loudest sample that counts as silence, -60 dBFS
+HUM_AFTER_S = 60  # of silence, then again and again
+HUM_S = 1
+HUM_HZ = 30
 MAX_QUEUED = 5  # packets; a slow phone loses audio instead of gaining delay
 
 
@@ -106,6 +112,38 @@ def reveal_host(sdp: str, ip: str) -> str:
     return re.sub(r"\S+\.local(?= \d+ typ host)", ip, sdp)
 
 
+class KeepAwake:
+    """Hums briefly during long silence, because many Bluetooth speakers switch off without a signal.
+
+    30 Hz at a low level: small speakers barely play it and ears barely hear it.
+    """
+
+    def __init__(self, level_db: float) -> None:
+        peak = 32767 * 10 ** (level_db / 20)
+        count = HUM_S * RATE
+        hum = array("h")
+        for i in range(count):
+            fade = math.sin(math.pi * i / count) ** 2  # no click at either end
+            sample = round(peak * fade * math.sin(2 * math.pi * HUM_HZ * i / RATE))
+            hum.extend((sample, sample))
+        self.hum = [hum[i : i + 2 * FRAME] for i in range(0, len(hum), 2 * FRAME)]
+        self.wait = HUM_AFTER_S * RATE // FRAME
+        self.silent_frames = 0
+
+    def __call__(self, pcm: bytes) -> bytes:
+        samples = memoryview(pcm).cast("h")
+        if max(samples) > SILENT or min(samples) < -SILENT:
+            self.silent_frames = 0
+            return pcm
+        position = self.silent_frames - self.wait
+        self.silent_frames += 1
+        if position < 0:
+            return pcm
+        if position == len(self.hum) - 1:
+            self.silent_frames = 0
+        return array("h", map(int.__add__, samples, self.hum[position])).tobytes()
+
+
 class PhoneTrack(MediaStreamTrack):
     kind = "audio"
 
@@ -125,8 +163,9 @@ class PhoneTrack(MediaStreamTrack):
 class Broadcaster:
     """Encodes the sound once and hands the packets to every phone."""
 
-    def __init__(self, bitrate: int) -> None:
+    def __init__(self, bitrate: int, hum_db: float) -> None:
         self.phones: dict[RTCPeerConnection, PhoneTrack] = {}
+        self.keep_awake = KeepAwake(hum_db)
         self.encoder = av.CodecContext.create("libopus", "w")
         self.encoder.bit_rate = bitrate
         self.encoder.format = "s16"
@@ -150,7 +189,7 @@ class Broadcaster:
             while True:
                 pcm = await recorder.stdout.readexactly(FRAME_BYTES)
                 frame = av.AudioFrame(format="s16", layout="stereo", samples=FRAME)
-                frame.planes[0].update(pcm)
+                frame.planes[0].update(self.keep_awake(pcm))
                 frame.sample_rate = RATE
                 frame.time_base = Fraction(1, RATE)
                 frame.pts = pts
@@ -215,8 +254,8 @@ async def index(_: web.Request) -> web.FileResponse:
     return web.FileResponse(BUILD / "index.html")
 
 
-async def serve(port: int, bitrate: int, source: str) -> None:
-    broadcaster = Broadcaster(bitrate)
+async def serve(port: int, bitrate: int, hum_db: float, source: str) -> None:
+    broadcaster = Broadcaster(bitrate, hum_db)
     app = web.Application()
     app.router.add_post("/offer", broadcaster.offer)
     app.router.add_post("/delay", delay)
@@ -252,19 +291,29 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--bitrate", type=int, default=256, help="kbit/s")
     parser.add_argument(
+        "--hum",
+        type=float,
+        default=-40,
+        metavar="DB",
+        help="level of the hum that keeps Bluetooth speakers awake, 0 is full volume "
+        "(default: %(default)s)",
+    )
+    parser.add_argument(
         "--source",
         help="record this PulseAudio source instead of making a virtual output; "
         "@DEFAULT_MONITOR@ also keeps the PC speakers on",
     )
     args = parser.parse_args()
+    if args.hum > 0:
+        parser.error("--hum can't be above 0")
     if not (BUILD / "index.html").exists():
         parser.error("web page not built, run: pnpm -C web install && pnpm -C web build")
 
     if args.source:
-        asyncio.run(serve(args.port, args.bitrate * 1000, args.source))
+        asyncio.run(serve(args.port, args.bitrate * 1000, args.hum, args.source))
     else:
         with virtual_sink() as source:
-            asyncio.run(serve(args.port, args.bitrate * 1000, source))
+            asyncio.run(serve(args.port, args.bitrate * 1000, args.hum, source))
 
 
 if __name__ == "__main__":

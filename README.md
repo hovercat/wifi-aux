@@ -13,9 +13,12 @@ Scan the QR code, tap Start. While it runs, the PC has an output device called "
 
 **Video sync:** the phone reports how late its sound is, and players that honour the output's latency hold back the picture. The phone can't measure Bluetooth, so set "Headphone delay" on the page once by eye.
 
+**Speaker stays awake:** many Bluetooth speakers turn off when it's quiet for long. After every minute of silence, the server plays a one-second hum, so deep and quiet that you shouldn't hear it.
+
 - `--source @DEFAULT_MONITOR@`: no virtual device, PC speakers keep playing too, no video sync
 - `--bitrate 256`: Opus bitrate in kbit/s
 - `--port 8765`
+- `--hum -40`: level of the hum in dB. If your speaker still turns off, try `--hum -30`.
 
 Needs `uv`, `pnpm`, and PipeWire with `pactl`, `parec` and `pw-cli`.
 
