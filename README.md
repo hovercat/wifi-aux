@@ -1,6 +1,6 @@
-# weeb-dongle
+# wifi-aux
 
-Turns a phone into a Bluetooth dongle for the PC: PC sound → WLAN → phone → Bluetooth headphones.
+An aux cable over WiFi. Turns a phone into a Bluetooth dongle for the PC: PC sound → WLAN → phone → Bluetooth headphones.
 
 ## Use
 
@@ -9,7 +9,7 @@ pnpm -C web install && pnpm -C web build   # once, and after changes in web/
 ./server.py
 ```
 
-Scan the QR code, tap Start. While it runs, the PC has an output device called "weeb-dongle" which is the default; the PC speakers stay silent. Ctrl+C restores the old default.
+Scan the QR code, tap Start. While it runs, the PC has an output device called "wifi-aux" which is the default; the PC speakers stay silent. Ctrl+C restores the old default.
 
 **Video sync:** the phone reports how late its sound is, and players that honour the output's latency hold back the picture. The phone can't measure Bluetooth, so set "Headphone delay" on the page once by eye.
 

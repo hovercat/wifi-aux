@@ -26,7 +26,7 @@ from aiortc import (
 )
 
 BUILD = Path(__file__).parent / "web" / "build"
-SINK = "weeb_dongle"
+SINK = "wifi_aux"
 TAP = f"{SINK}_tap"  # swallows the sound that SINK passes on; recorded from here
 RATE = 48000
 FRAME = 960  # samples, 20 ms
@@ -61,7 +61,7 @@ def virtual_sink():
             f"sink_name={TAP}",
             f"rate={RATE}",
             "channels=2",
-            "sink_properties=device.description=weeb-dongle-internal",
+            "sink_properties=device.description=wifi-aux-internal",
         )
         # A null sink can't announce a delay, a remap sink can.
         pactl(
@@ -69,7 +69,7 @@ def virtual_sink():
             "module-remap-sink",
             f"sink_name={SINK}",
             f"master={TAP}",
-            "sink_properties=device.description=weeb-dongle",
+            "sink_properties=device.description=wifi-aux",
         )
         pactl("set-default-sink", SINK)
         yield f"{TAP}.monitor"

@@ -21,7 +21,7 @@
 		const r = new Receiver(audio, buffer, headphones);
 		receiver = r;
 		if ('mediaSession' in navigator) {
-			navigator.mediaSession.metadata = new MediaMetadata({ title: 'PC sound', artist: 'weeb-dongle' });
+			navigator.mediaSession.metadata = new MediaMetadata({ title: 'PC sound', artist: 'wifi-aux' });
 			navigator.mediaSession.setActionHandler('play', () => r.start());
 			navigator.mediaSession.setActionHandler('pause', () => r.stop());
 		}
@@ -44,7 +44,7 @@
 	}
 </script>
 
-<svelte:head><title>weeb-dongle</title></svelte:head>
+<svelte:head><title>wifi-aux</title></svelte:head>
 
 <audio bind:this={audio}></audio>
 
