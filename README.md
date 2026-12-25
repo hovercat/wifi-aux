@@ -1,5 +1,7 @@
 # Hear your PC on Bluetooth headphones, through your phone
 
+[![tests](https://github.com/hovercat/wifi-aux/actions/workflows/test.yml/badge.svg)](https://github.com/hovercat/wifi-aux/actions/workflows/test.yml) [![safety](https://github.com/hovercat/wifi-aux/actions/workflows/safety.yml/badge.svg)](https://github.com/hovercat/wifi-aux/actions/workflows/safety.yml) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/hovercat/wifi-aux/badge)](https://scorecard.dev/viewer/?uri=github.com/hovercat/wifi-aux)
+
 Your PC has no Bluetooth, but your phone does? **wifi-aux** is an aux cable over WiFi.
 
 For example, it's late, you want to watch a film on the PC, and your headphones are paired with your phone:
@@ -95,6 +97,14 @@ The tests need a running `server.py`, Chromium (`CHROMIUM=/usr/bin/chromium`) an
 - `node web/tests/e2e.mjs http://<PC address>:8765` checks the sound.
 - `node web/tests/microphone.mjs http://<PC address>:8765` checks the microphone.
 - `node web/tests/public.mjs '<"anywhere else" link>'` checks that `--public` keeps others out.
+
+## Is it safe?
+
+- **It records** the sound your PC plays, and your phone's microphone only after you tap the button.
+- **It sends** the sound directly to the phones that opened the page, encrypted. With `--public`, Cloudflare and Tailscale help them find each other.
+- **It changes** your PC's sound output while it runs, and puts it back when you stop it.
+
+On every change, GitHub runs the tests, looks for passwords and keys in all commits, and checks the code for known kinds of security holes. The badges at the top show the result. The [OpenSSF Scorecard](https://scorecard.dev) is an outside check: it rates from 0 to 10 how carefully a project is run. None of this is a guarantee, so feel free to read the code. Found a hole? See [SECURITY.md](SECURITY.md).
 
 ## License
 
