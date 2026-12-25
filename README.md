@@ -32,7 +32,7 @@ There is no app to install: the phone only opens a web page.
 - **Friends can listen too,** even when they are [not on your WiFi](#listen-from-anywhere).
 
 > [!IMPORTANT]
-> **Code and documentation are written by AI.** It was made with lots of care, using Claude Opus 5.6 and [reply-alt](https://github.com/hovercat/reply-alt).
+> **Code and documentation are written by AI.** They were made with lots of care, using Claude Opus 5.6 and [reply-alt](https://github.com/hovercat/reply-alt).
 
 ## Start
 
