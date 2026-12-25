@@ -95,3 +95,7 @@ The tests need a running `server.py`, Chromium (`CHROMIUM=/usr/bin/chromium`) an
 - `node web/tests/e2e.mjs http://<PC address>:8765` checks the sound.
 - `node web/tests/microphone.mjs http://<PC address>:8765` checks the microphone.
 - `node web/tests/public.mjs '<"anywhere else" link>'` checks that `--public` keeps others out.
+
+## License
+
+[CC BY 4.0](LICENSE): use, change and share it, also commercially, as long as you credit hovercat.
