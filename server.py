@@ -178,7 +178,8 @@ def reveal_host(sdp: str, ip: str) -> str:
 
     Resolving that name needs multicast, which often fails over WLAN.
     """
-    return re.sub(r"\S+\.local(?= \d+ typ host)", ip, sdp)
+    # (?<!\S): only try at the start of a word, or one endless word would keep the server busy.
+    return re.sub(r"(?<!\S)\S+\.local(?= \d+ typ host)", ip, sdp)
 
 
 def with_gateway(sdp: str) -> str:
