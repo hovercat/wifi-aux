@@ -31,6 +31,9 @@ There is no app to install: the phone only opens a web page.
 - **Bluetooth speakers stay awake.** Many turn off when it's quiet. A very low, quiet hum once a minute prevents that.
 - **Friends can listen too,** even when they are [not on your WiFi](#listen-from-anywhere).
 
+> [!IMPORTANT]
+> **Code and documentation are written by AI.** It was made with lots of care, using Claude Opus 5.6 and [reply-alt](https://github.com/hovercat/reply-alt).
+
 ## Start
 
 You need Linux with PipeWire, [uv](https://docs.astral.sh/uv/) and [pnpm](https://pnpm.io). In this folder, build the web page once:
