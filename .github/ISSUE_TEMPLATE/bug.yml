@@ -1,0 +1,24 @@
+name: Something doesn't work
+description: Tell me what went wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Everyone can read this. Please leave out passwords and private chats.
+  - type: textarea
+    attributes:
+      label: What did you do, and what happened?
+      placeholder: "For example: I scanned the code and tapped Start. The page says Playing, but I hear nothing."
+    validations: { required: true }
+  - type: textarea
+    attributes:
+      label: What did you expect instead?
+  - type: input
+    attributes:
+      label: Your PC's system, your phone and its browser
+      placeholder: "For example: Manjaro, Android 16 with Chrome"
+    validations: { required: true }
+  - type: textarea
+    attributes:
+      label: Error message, if there is one
+      render: text
