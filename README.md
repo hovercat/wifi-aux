@@ -98,6 +98,8 @@ The tests need a running `server.py`, Chromium (`CHROMIUM=/usr/bin/chromium`) an
 - `node web/tests/microphone.mjs http://<PC address>:8765` checks the microphone.
 - `node web/tests/public.mjs '<"anywhere else" link>'` checks that `--public` keeps others out.
 
+On every change, GitHub runs the first two with a virtual sound card, see `web/tests/ci.sh`. The third needs Tailscale, so run it yourself.
+
 ## Is it safe?
 
 - **It records** the sound your PC plays, and your phone's microphone only after you tap the button.
