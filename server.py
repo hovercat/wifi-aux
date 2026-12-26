@@ -7,6 +7,7 @@
 
 import argparse
 import asyncio
+import base64
 import fcntl
 import hmac
 import io
@@ -567,13 +568,18 @@ def lan_app(
     return app
 
 
+def new_secret() -> str:
+    """Only letters and digits, and their case doesn't matter, so its QR code stays small."""
+    return base64.b32encode(secrets.token_bytes(16)).decode().rstrip("=").lower()
+
+
 def guard(secret: str):
     """Everyone may load the page, but only the QR code's secret lets it do something."""
-    expected = f"Bearer {secret}".encode()
+    expected = f"Bearer {secret}".encode().upper()
 
     @web.middleware
     async def check(request: web.Request, handler) -> web.StreamResponse:
-        given = request.headers.get("Authorization", "").encode(errors="replace")
+        given = request.headers.get("Authorization", "").encode(errors="replace").upper()
         if request.method not in ("GET", "HEAD") and not hmac.compare_digest(given, expected):
             raise web.HTTPUnauthorized(text="wrong secret")
         return await handler(request)
@@ -603,18 +609,58 @@ def public_app(broadcaster: Broadcaster, secret: str) -> web.Application:
     return app
 
 
-def qr_lines(title: str, url: str) -> list[str]:
+def octants() -> list[str]:
+    """Characters with 2x4 dots. The index has a bit for each dot, row by row from the top left."""
+    older = {  # Unicode already had these, so they are missing from the block of octants
+        0x00: " ", 0x01: "\U0001cea8", 0x02: "\U0001ceab", 0x03: "\U0001fb82", 0x05: "▘",
+        0x0A: "▝", 0x0F: "▀", 0x14: "\U0001fbe6", 0x28: "\U0001fbe7", 0x3F: "\U0001fb85",
+        0x40: "\U0001cea3", 0x50: "▖", 0x55: "▌", 0x5A: "▞", 0x5F: "▛", 0x80: "\U0001cea0",
+        0xA0: "▗", 0xA5: "▚", 0xAA: "▐", 0xAF: "▜", 0xC0: "▂", 0xF0: "▄", 0xF5: "▙",
+        0xFA: "▟", 0xFC: "▆", 0xFF: "█",
+    }  # fmt: skip
+    block = map(chr, range(0x1CD00, 0x1CDE6))
+    return [older.get(dots) or next(block) for dots in range(256)]
+
+
+def small_lines(code: segno.QRCode) -> list[str]:
+    """Half as wide and high as segno's, but only newer terminals can show it."""
+    chars = octants()
+    light = [[not dark for dark in row] for row in code.matrix_iter(border=2)]
+    size = len(light)
+    return [
+        "".join(
+            chars[
+                sum(
+                    light[y + dot // 2][x + dot % 2] << dot
+                    for dot in range(8)
+                    if y + dot // 2 < size and x + dot % 2 < size
+                )
+            ]
+            for x in range(0, size, 2)
+        )
+        for y in range(0, size, 4)
+    ]
+
+
+def qr_lines(title: str, url: str, small: bool) -> list[str]:
     # No error correction needed on a screen, and a smaller code is easier to scan.
-    out = io.StringIO()
-    segno.make(url, error="l", boost_error=False).terminal(out, border=2, compact=True)
-    lines = out.getvalue().splitlines()
-    width = max(map(len, lines))
+    # They store capitals in less space, and neither address nor secret cares. Only # doesn't fit in.
+    address, *secret = url.upper().split("#")
+    parts = [address, "#", *secret] if secret else [address]
+    code = segno.make(parts, error="l", boost_error=False, micro=False)  # phones can't read Micro QR
+    if small:
+        lines = small_lines(code)
+    else:
+        out = io.StringIO()
+        code.terminal(out, border=1, compact=True)
+        lines = out.getvalue().splitlines()
+    width = max(map(len, (title, *lines)))
     return [line.ljust(width) for line in (title, *lines)]
 
 
-def show(*codes: tuple[str, str]) -> None:
+def show(*codes: tuple[str, str], small: bool) -> None:
     """Print titles and links as QR codes, next to each other if they fit."""
-    blocks = [qr_lines(title, url) for title, url in codes]
+    blocks = [qr_lines(title, url, small) for title, url in codes]
     gap = " " * 4
     if sum(len(b[0]) for b in blocks) + len(gap) * (len(blocks) - 1) > terminal_width():
         rows = [line for block in blocks for line in ("", *block)]
@@ -669,22 +715,26 @@ async def funnel(port: int, opened: asyncio.Future[str]) -> None:
         await end(process)
 
 
-async def show_public(wifi: tuple[str, str], opened: asyncio.Future[str], secret: str) -> None:
+async def show_public(
+    wifi: tuple[str, str], opened: asyncio.Future[str], secret: str, small: bool
+) -> None:
     """Show both codes together, but don't let bad internet hold up the WiFi one."""
     try:
         address = await asyncio.wait_for(asyncio.shield(opened), FUNNEL_WAIT_S)
-        show(wifi, ("ANYWHERE ELSE", f"{address}/#{secret}"))
+        show(wifi, ("ANYWHERE ELSE", f"{address}/#{secret}"), small=small)
     except TimeoutError:
-        show(wifi)
+        show(wifi, small=small)
         print("Waiting for Tailscale to open the public link...", flush=True)
-        show(("ANYWHERE ELSE", f"{await opened}/#{secret}"))
+        show(("ANYWHERE ELSE", f"{await opened}/#{secret}"), small=small)
 
 
-async def serve(port: int, bitrate: int, hum_db: float, source: str, public: bool) -> None:
+async def serve(
+    port: int, bitrate: int, hum_db: float, source: str, public: bool, small_qr: bool
+) -> None:
     broadcaster = Broadcaster(bitrate, hum_db)
     microphone = Microphone()
     # Two secrets, so the public link doesn't open the microphone to someone on the LAN.
-    lan_secret = f"wifi-{secrets.token_urlsafe(16)}" if public else None
+    lan_secret = f"wifi-{new_secret()}" if public else None
     lan = web.AppRunner(lan_app(broadcaster, microphone, lan_secret))
     await lan.setup()
     runners = [lan]
@@ -701,7 +751,7 @@ async def serve(port: int, bitrate: int, hum_db: float, source: str, public: boo
         await web.TCPSite(lan, port=port + 1, ssl_context=https(ip)).start()
         url = f"https://{ip}:{port + 1}"
         if public:
-            secret = secrets.token_urlsafe(16)
+            secret = new_secret()
             internet = web.AppRunner(public_app(broadcaster, secret))
             await internet.setup()
             runners.append(internet)
@@ -711,11 +761,11 @@ async def serve(port: int, bitrate: int, hum_db: float, source: str, public: boo
             tasks.add(asyncio.create_task(funnel(port, opened)))
             # After the #, so browsers never send it along when they load the page.
             wifi = ("SAME WIFI", f"{url}/#{lan_secret}")
-            codes = asyncio.create_task(show_public(wifi, opened, secret))
+            codes = asyncio.create_task(show_public(wifi, opened, secret, small_qr))
         else:
             # HTTP sends browsers on to HTTPS, one port up.
             await web.TCPSite(lan, port=port).start()
-            show(("Open on the phone", url))
+            show(("Open on the phone", url), small=small_qr)
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()
@@ -756,6 +806,11 @@ def main() -> None:
         help="let phones listen from any network, through Tailscale Funnel; "
         "only the links in the QR codes work, and only until the server stops",
     )
+    parser.add_argument(
+        "--small-qr",
+        action="store_true",
+        help="make the QR codes half as wide and high; needs a terminal that knows Unicode 16",
+    )
     args = parser.parse_args()
     if args.hum > 0:
         parser.error("--hum can't be above 0")
@@ -765,7 +820,9 @@ def main() -> None:
     sink = nullcontext(args.source) if args.source else virtual_sink()
     try:
         with virtual_microphone(), sink as source:
-            asyncio.run(serve(args.port, args.bitrate * 1000, args.hum, source, args.public))
+            asyncio.run(
+                serve(args.port, args.bitrate * 1000, args.hum, source, args.public, args.small_qr)
+            )
     except FunnelStopped as e:
         sys.exit(str(e))
 

@@ -87,6 +87,7 @@ For the second one, your PC needs [Tailscale](https://tailscale.com), a program 
 - `--source @DEFAULT_MONITOR@` keeps the PC's speakers on too, but videos are no longer in sync.
 - `--hum -30` makes the hum louder, if your speaker still turns off. Normal is `-40`.
 - `--bitrate 96` sends less data. Normal is `256` kbit/s.
+- `--small-qr` makes the QR codes about half as wide and high. If you see boxes or question marks instead, your terminal is too old for it.
 - `--port 9000` uses ports 9000 and 9001. Normal is 8765 and 8766.
 
 ## For developers
