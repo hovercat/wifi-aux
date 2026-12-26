@@ -5,14 +5,14 @@ const GATHER_MS = 3000;
 /** WebRTC often recovers from a gap by itself, much faster than a new connection. */
 export const RECOVER_MS = 15000;
 
-/** `server.py --public` puts secrets into its links. Without it there is none. */
+/** `server.py --public` puts secrets into its links, in capitals in the QR codes. Without it there is none. */
 function secret(): string {
 	return location.hash.slice(1);
 }
 
 /** Did the page come over the internet? */
 export function isPublic(): boolean {
-	return secret() !== '' && !secret().startsWith('wifi-');
+	return secret() !== '' && !secret().toLowerCase().startsWith('wifi-');
 }
 
 export class WrongSecret extends Error {

@@ -22,6 +22,7 @@ for (const path of ['/offer', '/delay']) {
 	await expect(`${path} without secret`, 401, path, post());
 	await expect(`${path} with wrong secret`, 401, path, post(`Bearer ${secret.slice(1)}x`));
 	await expect(`${path} with secret, bad body`, 400, path, post(`Bearer ${secret}`));
+	await expect(`${path} with secret in capitals`, 400, path, post(`Bearer ${secret.toUpperCase()}`));
 }
 await expect('secret in the query does not count', 401, `/offer?${secret}`, post());
 await expect('no microphone', 405, '/microphone', post(`Bearer ${secret}`));
