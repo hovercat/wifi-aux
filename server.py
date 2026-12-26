@@ -605,8 +605,11 @@ def public_app(broadcaster: Broadcaster, secret: str) -> web.Application:
 
 def qr_lines(title: str, url: str) -> list[str]:
     # No error correction needed on a screen, and a smaller code is easier to scan.
+    if "#" not in url:  # a secret must keep its case, an address doesn't care
+        url = url.upper()  # QR codes store capitals in less space
     out = io.StringIO()
-    segno.make(url, error="l", boost_error=False).terminal(out, border=2, compact=True)
+    code = segno.make(url, error="l", boost_error=False, micro=False)  # phones can't read Micro QR
+    code.terminal(out, border=1, compact=True)
     lines = out.getvalue().splitlines()
     width = max(map(len, lines))
     return [line.ljust(width) for line in (title, *lines)]
