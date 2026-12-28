@@ -4,9 +4,17 @@ import { spawn } from 'node:child_process';
 import { chromium } from 'playwright';
 
 const url = process.argv[2];
-const tone = spawn('sh', ['-c',
-	`ffmpeg -v error -f lavfi -i "aevalsrc=0.3*sin(2*PI*440*t)|0.3*sin(2*PI*880*t):s=48000:d=60" -f s16le - | paplay --raw --format=s16le --rate=48000 --channels=2`
-], { detached: true, stdio: 'inherit' });
+const tone =
+	process.platform === 'win32'
+		? spawn('python', ['-c', `
+import subprocess, tempfile, winsound
+wav = tempfile.mktemp(suffix='.wav')
+subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'aevalsrc=0.3*sin(2*PI*440*t)|0.3*sin(2*PI*880*t):s=48000:d=60', wav], check=True)
+winsound.PlaySound(wav, winsound.SND_FILENAME)
+`], { stdio: 'inherit' })
+		: spawn('sh', ['-c',
+			`ffmpeg -v error -f lavfi -i "aevalsrc=0.3*sin(2*PI*440*t)|0.3*sin(2*PI*880*t):s=48000:d=60" -f s16le - | paplay --raw --format=s16le --rate=48000 --channels=2`
+		], { detached: true, stdio: 'inherit' });
 
 const browser = await chromium.launch({
 	executablePath: process.env.CHROMIUM,
@@ -60,5 +68,5 @@ try {
 	console.log('ok');
 } finally {
 	await browser.close();
-	try { process.kill(-tone.pid); } catch {}
+	try { process.platform === 'win32' ? tone.kill() : process.kill(-tone.pid); } catch {}
 }

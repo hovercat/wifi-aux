@@ -59,6 +59,20 @@ Your PC's speakers are silent while it runs. Ctrl+C stops it and turns them back
 
 **Who can listen?** Everyone on your WiFi who opens the page. They can also be your microphone, so don't use it like this in a café.
 
+## On Windows
+
+You need [uv](https://docs.astral.sh/uv/) and [pnpm](https://pnpm.io), but no PipeWire. Build the page and start it the same way:
+
+```sh
+pnpm -C web install
+pnpm -C web build
+uv run server.py
+```
+
+It records what your default speakers play. Your PC speakers stay on while it runs, because Windows has no silent output to switch to, and there is no "Headphone delay" setting.
+
+**To use the phone as a microphone,** install a virtual audio cable such as [VB-CABLE](https://vb-audio.com/Cable/). The phone's sound plays into "CABLE Input", and programs record from "CABLE Output". Choose that as the microphone in each program, because Windows lets only you change the default one. If your cable has another name, pass part of it with `--mic-device`. Without a cable, everything else still works.
+
 ## Listen from anywhere
 
 ```sh

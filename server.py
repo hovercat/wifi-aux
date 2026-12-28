@@ -1,14 +1,13 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["aiohttp>=3.11", "aiortc>=1.18,<2", "av>=14", "cryptography>=44", "ifaddr>=0.2", "segno>=1.6"]
+# dependencies = ["aiohttp>=3.11", "aiortc>=1.18,<2", "av>=14", "cryptography>=44", "ifaddr>=0.2", "segno>=1.6", "PyAudioWPatch>=0.2.12.9; sys_platform == 'win32'"]
 # ///
 """Send PC sound to phones on the LAN over WebRTC, and their microphone back."""
 
 import argparse
 import asyncio
 import base64
-import fcntl
 import hmac
 import io
 import ipaddress
@@ -43,6 +42,12 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
+WINDOWS = sys.platform == "win32"
+if WINDOWS:
+    import winaudio
+else:
+    import fcntl
+
 BUILD = Path(__file__).parent / "web" / "build"
 CERTS = Path(__file__).parent / ".cert"
 SINK = "wifi_aux"
@@ -67,6 +72,7 @@ FUNNEL_WAIT_S = 5
 MAX_PUBLIC_BODY = 64 * 1024
 TAILSCALE = [ipaddress.ip_network(n) for n in ("100.64.0.0/10", "fd7a:115c:a1e0::/48")]
 PUBLIC = web.AppKey("public", bool)
+MIC_DEVICE = "CABLE Input"  # Windows: the virtual cable that phones play into
 MAX_QUEUED = 5  # packets; a slow phone loses audio instead of gaining delay
 
 
@@ -87,6 +93,9 @@ def unload(*names: str) -> None:
 @contextmanager
 def virtual_sink():
     """Make a silent output device the default one, and undo that on exit."""
+    if WINDOWS:
+        yield None  # Windows has none; the speakers stay on
+        return
     unload(SINK, TAP)  # left over from a crash
     previous = pactl("get-default-sink")
     try:
@@ -118,6 +127,9 @@ def virtual_sink():
 @contextmanager
 def virtual_microphone():
     """An input device for programs. Silent until a phone lends its microphone."""
+    if WINDOWS:
+        yield  # the virtual cable has to be installed already
+        return
     unload(MIC, MIC_TAP)  # left over from a crash
     try:
         pactl(
@@ -153,6 +165,8 @@ async def end(process: asyncio.subprocess.Process) -> None:
 
 def announce_delay(ms: int) -> None:
     """Tell players how late the sound is heard, so they hold back the picture."""
+    if WINDOWS:
+        return  # Windows has no place to say it
     subprocess.run(
         ["pw-cli", "set-param", SINK, "ProcessLatency", f"{{ ns = {ms * 1_000_000} }}"],
         check=True,
@@ -200,6 +214,12 @@ def with_gateway(sdp: str) -> str:
 
 
 def default_gateway() -> str | None:
+    if WINDOWS:
+        routes = subprocess.run(
+            ["route", "print", "-4", "0.0.0.0"], capture_output=True, text=True
+        ).stdout.splitlines()
+        found = [w for w in map(str.split, routes) if w[:2] == ["0.0.0.0", "0.0.0.0"] and len(w) >= 5]
+        return min(found, key=lambda w: int(w[4]))[2] if found else None
     for line in Path("/proc/net/route").read_text().splitlines()[1:]:
         _, destination, gateway, *_ = line.split()
         if destination == "00000000" and gateway != "00000000":
@@ -364,6 +384,16 @@ class Broadcaster:
         self.encoder.options = {"application": "audio"}
 
     async def run(self, source: str) -> None:
+        if WINDOWS:
+            recorder = winaudio.Recorder()
+            try:
+                await self.send(recorder.frames())
+            finally:
+                recorder.close()
+            return
+        await self.send(self.parec(source))
+
+    async def parec(self, source: str):
         recorder = await asyncio.create_subprocess_exec(
             "parec",
             f"--device={source}",
@@ -373,25 +403,28 @@ class Broadcaster:
             "--latency-msec=20",
             stdout=subprocess.PIPE,
         )
-        pts = 0
         try:
             while True:
-                pcm = await recorder.stdout.readexactly(FRAME_BYTES)
-                frame = av.AudioFrame(format="s16", layout="stereo", samples=FRAME)
-                frame.planes[0].update(self.keep_awake(pcm))
-                frame.sample_rate = RATE
-                frame.time_base = Fraction(1, RATE)
-                frame.pts = pts
-                pts += FRAME
-                for packet in self.encoder.encode(frame):
-                    # The encoder starts below zero; RTP timestamps can't.
-                    packet.pts += RATE
-                    for track in self.phones.values():
-                        track.push(packet)
+                yield await recorder.stdout.readexactly(FRAME_BYTES)
         except asyncio.IncompleteReadError:
             raise RuntimeError("parec stopped, no more sound to send") from None
         finally:
             await end(recorder)
+
+    async def send(self, frames) -> None:
+        pts = 0
+        async for pcm in frames:
+            frame = av.AudioFrame(format="s16", layout="stereo", samples=FRAME)
+            frame.planes[0].update(self.keep_awake(pcm))
+            frame.sample_rate = RATE
+            frame.time_base = Fraction(1, RATE)
+            frame.pts = pts
+            pts += FRAME
+            for packet in self.encoder.encode(frame):
+                # The encoder starts below zero; RTP timestamps can't.
+                packet.pts += RATE
+                for track in self.phones.values():
+                    track.push(packet)
 
     async def offer(self, request: web.Request) -> web.Response:
         public = request.app[PUBLIC]
@@ -426,10 +459,11 @@ class Broadcaster:
 class Microphone:
     """Plays the phones' microphones into MIC, the default input while one is on."""
 
-    def __init__(self) -> None:
+    def __init__(self, device: str = MIC_DEVICE) -> None:
         self.phones: set[RTCPeerConnection] = set()
         self.playing: set[asyncio.Task] = set()
         self.previous = ""
+        self.device = device
 
     async def offer(self, request: web.Request) -> web.Response:
         pc = connection(public=False)
@@ -453,7 +487,7 @@ class Microphone:
         return await answer(request, pc)
 
     def add(self, pc: RTCPeerConnection) -> None:
-        if not self.phones:
+        if not self.phones and not WINDOWS:
             self.previous = pactl("get-default-source")
             pactl("set-default-source", MIC)
         self.phones.add(pc)
@@ -463,10 +497,12 @@ class Microphone:
             return
         self.phones.remove(pc)
         # Leave the default alone if the user picked another one meanwhile.
-        if not self.phones and self.previous and pactl("get-default-source") == MIC:
+        if not WINDOWS and not self.phones and self.previous and pactl("get-default-source") == MIC:
             subprocess.run(["pactl", "set-default-source", self.previous])
 
     async def play(self, track: MediaStreamTrack) -> None:
+        if WINDOWS:
+            return await self.play_on_windows(track)
         player = await asyncio.create_subprocess_exec(
             "pacat",
             "--playback",
@@ -490,6 +526,22 @@ class Microphone:
             pass  # the phone hung up
         finally:
             await end(player)
+
+    async def play_on_windows(self, track: MediaStreamTrack) -> None:
+        try:
+            cable = winaudio.MicrophoneOutput(self.device)
+        except RuntimeError as e:
+            print(f"microphone: {e}. Install a virtual cable, see the README.", flush=True)
+            return
+        to_mono = av.AudioResampler(format="s16", layout="mono", rate=RATE)
+        try:
+            while True:
+                for frame in to_mono.resample(await track.recv()):
+                    cable.write(bytes(frame.planes[0])[: frame.samples * 2])
+        except MediaStreamError:
+            pass  # the phone hung up
+        finally:
+            cable.close()
 
     async def close(self) -> None:
         for pc in list(self.phones):
@@ -691,12 +743,17 @@ async def funnel(port: int, opened: asyncio.Future[str]) -> None:
     process = await asyncio.create_subprocess_exec(
         # In the foreground, Tailscale closes the funnel when the command ends.
         # setpriv ends the command even if this server gets killed.
-        *("setpriv", "--pdeathsig", "TERM"),
+        *(() if WINDOWS else ("setpriv", "--pdeathsig", "TERM")),
         *("tailscale", "funnel", f"http://127.0.0.1:{port}"),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        start_new_session=True,  # Ctrl+C is for this server, which then ends the command
+        # Ctrl+C is for this server, which then ends the command
+        **(
+            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+            if WINDOWS
+            else {"start_new_session": True}
+        ),
     )
     public = False
     try:
@@ -729,10 +786,10 @@ async def show_public(
 
 
 async def serve(
-    port: int, bitrate: int, hum_db: float, source: str, public: bool, small_qr: bool
+    port: int, bitrate: int, hum_db: float, source: str, public: bool, small_qr: bool, mic_device: str
 ) -> None:
     broadcaster = Broadcaster(bitrate, hum_db)
-    microphone = Microphone()
+    microphone = Microphone(mic_device)
     # Two secrets, so the public link doesn't open the microphone to someone on the LAN.
     lan_secret = f"wifi-{new_secret()}" if public else None
     lan = web.AppRunner(lan_app(broadcaster, microphone, lan_secret))
@@ -740,8 +797,12 @@ async def serve(
     runners = [lan]
 
     stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        asyncio.get_running_loop().add_signal_handler(sig, stop.set)
+        if WINDOWS:  # its event loop has no add_signal_handler
+            signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stop.set))
+        else:
+            loop.add_signal_handler(sig, stop.set)
 
     audio = asyncio.create_task(broadcaster.run(source))
     tasks = {audio, asyncio.create_task(stop.wait())}
@@ -782,6 +843,8 @@ async def serve(
 
 
 def main() -> None:
+    if WINDOWS:
+        sys.stdout.reconfigure(encoding="utf-8")  # the QR codes are block characters
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--port", type=int, default=8765, help="for HTTP, which only leads to HTTPS on the next port"
@@ -801,6 +864,13 @@ def main() -> None:
         "@DEFAULT_MONITOR@ also keeps the PC speakers on",
     )
     parser.add_argument(
+        "--mic-device",
+        default=MIC_DEVICE,
+        metavar="NAME",
+        help="Windows: part of the name of the playback device that phones' microphones play "
+        "into, normally a virtual cable (default: %(default)s)",
+    )
+    parser.add_argument(
         "--public",
         action="store_true",
         help="let phones listen from any network, through Tailscale Funnel; "
@@ -817,11 +887,15 @@ def main() -> None:
     if not (BUILD / "index.html").exists():
         parser.error("web page not built, run: pnpm -C web install && pnpm -C web build")
 
+    if WINDOWS and args.source:
+        parser.error("--source is for PulseAudio; Windows always records the default speakers")
     sink = nullcontext(args.source) if args.source else virtual_sink()
     try:
         with virtual_microphone(), sink as source:
             asyncio.run(
-                serve(args.port, args.bitrate * 1000, args.hum, source, args.public, args.small_qr)
+                serve(
+                    args.port, args.bitrate * 1000, args.hum, source, args.public, args.small_qr, args.mic_device
+                )
             )
     except FunnelStopped as e:
         sys.exit(str(e))
